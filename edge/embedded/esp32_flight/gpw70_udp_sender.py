@@ -215,15 +215,17 @@ def main() -> None:
     parser.add_argument("--alt-gain-1x", action="store_true", help="Use full 1.0x AltitudeHold gains (default: safe 0.5x)")
     parser.add_argument("--enable-auto", action="store_true", help="Allow entering M5 AUTO stub")
 
-    # Axes & button bindings (inspectable via --inspect)
-    parser.add_argument("--arm-axis", type=int, default=4, help="RT trigger axis for ARM toggle (default: 4)")
+    # Axes & button bindings (Bloody GPW70 Xbox layout verified via --inspect:
+    # A=0, B=1, X=3, Y=4, LB=9, Back=10, Start=11, RT=axis 4 [-32767 rest], LT=axis 5)
+    parser.add_argument("--kill-btn", type=int, default=10, help="Gamepad KILL button, same as SPACE (GPW70 Back = 10)")
+    parser.add_argument("--arm-axis", type=int, default=4, help="RT trigger axis for ARM toggle (GPW70 RT = 4)")
     parser.add_argument("--arm-btn", type=int, default=-1, help="Optional button for ARM toggle (-1 = disabled)")
-    parser.add_argument("--btn-m0", type=int, default=6, help="Gamepad button for M0 SENSORS (default: 6 / BACK)")
-    parser.add_argument("--btn-m1", type=int, default=0, help="Gamepad button for M1 HOVER (default: 0 / A)")
-    parser.add_argument("--btn-m2", type=int, default=1, help="Gamepad button for M2 CALM (default: 1 / B)")
-    parser.add_argument("--btn-m3", type=int, default=3, help="Gamepad button for M3 NORMAL (default: 3 / X)")
-    parser.add_argument("--btn-m4", type=int, default=4, help="Gamepad button for M4 UNLIMITED (requires holding --btn-combo; default: 4 / Y)")
-    parser.add_argument("--btn-combo", type=int, default=5, help="Modifier button held for M4 UNLIMITED unlock (default: 5 / LB)")
+    parser.add_argument("--btn-m0", type=int, default=11, help="Gamepad button for M0 SENSORS (GPW70 Start = 11)")
+    parser.add_argument("--btn-m1", type=int, default=0, help="Gamepad button for M1 HOVER (GPW70 A = 0)")
+    parser.add_argument("--btn-m2", type=int, default=1, help="Gamepad button for M2 CALM (GPW70 B = 1)")
+    parser.add_argument("--btn-m3", type=int, default=3, help="Gamepad button for M3 NORMAL (GPW70 X = 3)")
+    parser.add_argument("--btn-m4", type=int, default=4, help="Gamepad button for M4 UNLIMITED (requires holding --btn-combo; GPW70 Y = 4)")
+    parser.add_argument("--btn-combo", type=int, default=9, help="Modifier button held for M4 UNLIMITED unlock (GPW70 LB = 9)")
 
     parser.add_argument("--axis-roll", type=int, default=2)
     parser.add_argument("--axis-pitch", type=int, default=3)
@@ -312,10 +314,10 @@ def main() -> None:
     tty.setcbreak(stdin_fd)
 
     print("=== Chong-Fly M0-M5 Flight Sender (`esp32_flight`, 50 Hz) ===")
-    print("Laptop keys : [SPACE/k/ESC]=KILL | [r]=reset KILL | [0..5]=mode (!/@ -> M4 combo: '!') | [h]=latch HOVER_EST | [q]=quit")
+    print("Laptop keys : [SPACE/k/ESC]=KILL | [r]=reset KILL | [0..5]=mode ('$'=M4 combo) | [h]=latch HOVER_EST | [q]=quit")
     print(
-        f"Gamepad btns: M0={args.btn_m0} M1={args.btn_m1} M2={args.btn_m2} M3={args.btn_m3} "
-        f"M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis})\n"
+        f"Gamepad btns: KILL={args.kill_btn}(Back/Select) | M0={args.btn_m0}(Start) M1={args.btn_m1} "
+        f"M2={args.btn_m2} M3={args.btn_m3} M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis})\n"
     )
 
     t0_mono = time.monotonic()
@@ -362,7 +364,11 @@ def main() -> None:
                         if val == 1 and prev == 0:
                             last_pressed_btns.append(num)
                             if not args.inspect:
-                                if args.arm_btn >= 0 and num == args.arm_btn:
+                                if num == args.kill_btn:
+                                    kill_latched = True
+                                    armed = False
+                                    flash_notice("GAMEPAD KILL LATCHED! (press [r] at min thr to reset)")
+                                elif args.arm_btn >= 0 and num == args.arm_btn:
                                     try_toggle_arm()
                                 elif num == args.btn_m0:
                                     request_mode_change(0)
@@ -459,7 +465,8 @@ def main() -> None:
 
             # 4. Render live HUD at ~7 Hz
             if args.inspect and last_pressed_btns:
-                print(f"\n[INSPECT] Pressed button(s): {last_pressed_btns}")
+                tags = [f"{b}{' (KILL_BTN)' if b == args.kill_btn else ''}" for b in last_pressed_btns]
+                print(f"\n[INSPECT] Pressed button(s): {', '.join(tags)}")
 
             if now - last_print >= 0.14:
                 last_print = now
@@ -531,11 +538,27 @@ def main() -> None:
                 time.sleep(sleep_s)
             else:
                 next_tick = time.monotonic()
+    except KeyboardInterrupt:
+        if not args.inspect:
+            client_us = (time.monotonic_ns() // 1000) & 0xFFFFFFFF
+            for _ in range(3):
+                pkt = pack_flight_rc(
+                    seq, client_us, [1500, 1500, 1000, 1500, 1000, 1900, 1000, 1000],
+                    req_mode, RC_FLAG_KILL, 0, 500
+                )
+                try:
+                    sock.sendto(pkt, (args.ip, args.port))
+                except OSError:
+                    pass
+                seq += 1
     finally:
         termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
         os.close(js_fd)
         sock.close()
-        print("\nStopped safely (DISARM/KILL sent).")
+        if args.inspect:
+            print("\nInspect stopped.")
+        else:
+            print("\nStopped safely (DISARM/KILL sent).")
 
 
 if __name__ == "__main__":
