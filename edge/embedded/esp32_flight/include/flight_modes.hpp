@@ -1,0 +1,498 @@
+#pragma once
+/**
+ * @file flight_modes.hpp
+ * @brief M0-M5 Flight Mode State Machine, Safety Interlocks, Optical Flow Drift Damping,
+ *        Altimeter Failure 1s Hold -> Bumpless M3 Fallback, and Live M3 Hover Estimator.
+ */
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+#include "altitude_hold.hpp"
+#include "flight_pins.hpp"
+#include "flight_protocol.hpp"
+#include "sensor_filters.hpp"
+
+namespace chong_fly {
+namespace control {
+
+using protocol::FlightMode;
+using protocol::ModeReason;
+
+struct PilotInput {
+    uint16_t raw_ch[8] = {1500, 1500, 1000, 1500, 1000, 1900, 1000, 1000}; // AETR1234
+    FlightMode req_mode = FlightMode::M0_SENSORS;
+    uint8_t flags = 0;            // protocol::kRcFlag*
+    uint16_t hover_cal_pwm = 0;
+    int16_t target_alt_mm = 500;
+    bool link_ok = false;
+};
+
+struct AutoLeaseInput {
+    uint32_t sensor_seq_echo = 0;
+    uint32_t received_us = 0;
+    uint16_t ttl_ms = 0;
+    uint16_t trpy_pwm[4] = {1000, 1500, 1500, 1500};
+    bool valid = false;
+};
+
+struct AttitudeFeedback {
+    float roll_deg = 0.0f;
+    float pitch_deg = 0.0f;
+    bool fresh = false;
+};
+
+struct ModeStepOutput {
+    uint16_t crsf_ch[8] = {1500, 1500, 1000, 1500, 1000, 1900, 1000, 1000};
+    FlightMode active_mode = FlightMode::M0_SENSORS;
+    FlightMode prev_mode = FlightMode::M0_SENSORS;
+    ModeReason reason = ModeReason::BOOT;
+    bool armed = false;
+    bool kill_latched = false;
+    bool alt_fail_hold = false;
+    bool alt_fail_manual_latch = false;
+    int16_t target_height_mm = 500;
+    int16_t computed_height_mm = 0;
+    uint16_t hover_est_pwm = 0;
+    uint16_t hover_est_samples = 0;
+};
+
+class FlightModeManager {
+public:
+    explicit FlightModeManager(const config::FlightHardwareConfig& hw = config::kDefaultFlightConfig)
+        : hw_(hw), flow_ax_lpf_(5.0f), flow_ay_lpf_(5.0f) {}
+
+    /**
+     * @brief Inverts Betaflight 2025.12 ACTUAL roll/pitch curve (70/670, angle_limit=25)
+     *        so desired physical tilt in degrees maps accurately to stick PWM.
+     *        See `simulation/sitl_rc_units.py:25`.
+     */
+    static uint16_t desired_tilt_deg_to_pwm(float desired_deg, float bf_angle_limit_deg = 25.0f) {
+        const float clamped_deg = std::clamp(desired_deg, -bf_angle_limit_deg, bf_angle_limit_deg);
+        const float mag = std::abs(clamped_deg) / bf_angle_limit_deg * 670.0f;
+        // Solve 600*u^2 + 70*u = mag -> u = 2*mag / (70 + sqrt(70^2 + 2400*mag))
+        const float u = (mag <= 1e-5f) ? 0.0f
+                                       : (2.0f * mag) / (70.0f + std::sqrt(4900.0f + 2400.0f * mag));
+        const float signed_u = std::copysign(std::clamp(u, 0.0f, 1.0f), clamped_deg);
+        return static_cast<uint16_t>(std::lround(1500.0f + 500.0f * signed_u));
+    }
+
+    static float apply_expo(float u, float expo) {
+        const float x = std::clamp(u, -1.0f, 1.0f);
+        return x * (1.0f - expo) + (x * x * x) * expo;
+    }
+
+    static int mode_restrictiveness_rank(FlightMode m) {
+        switch (m) {
+            case FlightMode::M0_SENSORS:   return 0;
+            case FlightMode::M1_HOVER:     return 1;
+            case FlightMode::M2_CALM:      return 2;
+            case FlightMode::M3_NORMAL:    return 3;
+            case FlightMode::M5_AUTO:      return 3;
+            case FlightMode::M4_UNLIMITED: return 4;
+        }
+        return 3;
+    }
+
+    ModeStepOutput step(const PilotInput& in,
+                        const AutoLeaseInput& auto_in,
+                        const AttitudeFeedback& att,
+                        const AltitudeSample& alt_sample,
+                        const filters::OpticalFlowOutput& flow,
+                        float alt_kalman_vz_mps,
+                        float now_s,
+                        float dt_s,
+                        uint32_t latest_telem_seq) {
+        const float safe_dt = std::clamp(dt_s, 0.005f, 0.100f);
+
+        // 1. Process explicit hover PWM calibration & gain scale updates
+        const float gain_scale = (in.flags & protocol::kRcFlagAltGain1x) ? 1.0f : 0.5f;
+        if (in.flags & protocol::kRcFlagSetHoverPwm) {
+            alt_hold_.configure_hover(static_cast<float>(in.hover_cal_pwm),
+                                      hw_.bf_motor_idle_pwm, gain_scale);
+        } else if (alt_hold_.calibrated()) {
+            alt_hold_.set_gain_scale(gain_scale);
+        }
+
+        // 2. Immediate safety cutoffs: KILL, link loss (>200 ms), or extreme tilt (>60 deg)
+        if (in.flags & protocol::kRcFlagKill) {
+            kill_latched_ = true;
+            force_disarm(ModeReason::KILL_SWITCH);
+            return build_disarmed_output();
+        }
+        if (kill_latched_) {
+            // Clear kill only when link is OK, kill bit cleared, disarmed request, and throttle min
+            if (in.link_ok && in.raw_ch[4] < 1300 && in.raw_ch[2] < 1050) {
+                kill_latched_ = false;
+            } else {
+                return build_disarmed_output();
+            }
+        }
+        if (!in.link_ok) {
+            force_disarm(ModeReason::LINK_LOSS_DISARM);
+            return build_disarmed_output();
+        }
+        if (armed_ && att.fresh && (std::abs(att.roll_deg) > 60.0f || std::abs(att.pitch_deg) > 60.0f)) {
+            kill_latched_ = true;  // Require explicit reset after >60 deg crash/tumble
+            force_disarm(ModeReason::TILT_OVER_60_DISARM);
+            return build_disarmed_output();
+        }
+
+        // 3. Stick deflection check (for mode transitions & M5 AUTO pilot override)
+        const bool sticks_centered = (std::abs(static_cast<int>(in.raw_ch[0]) - 1500) <= 45) &&
+                                     (std::abs(static_cast<int>(in.raw_ch[1]) - 1500) <= 45) &&
+                                     (std::abs(static_cast<int>(in.raw_ch[3]) - 1500) <= 45);
+
+        // Pilot stick override in M5 AUTO -> immediate handover to M2 CALM (or M3 if uncalibrated)
+        if (active_mode_ == FlightMode::M5_AUTO && !sticks_centered) {
+            set_mode(alt_hold_.calibrated() ? FlightMode::M2_CALM : FlightMode::M3_NORMAL,
+                     ModeReason::STICK_OVERRIDE_TO_M2);
+        }
+
+        // 4. Requested mode transition validation
+        //    After ALT FAIL -> M3 fallback, ignore stale M1/M2 requests in flight until sender/pilot
+        //    syncs to M3 (`alt_fail_ack_`), and require a healthy altimeter sample to re-engage M1/M2!
+        if (alt_fail_manual_latch_ && in.req_mode == FlightMode::M3_NORMAL) {
+            alt_fail_ack_ = true;
+        }
+        const bool stale_alt_req = alt_fail_manual_latch_ && !alt_fail_ack_ &&
+                                   (in.req_mode == FlightMode::M1_HOVER || in.req_mode == FlightMode::M2_CALM);
+        if (in.req_mode != active_mode_ && !alt_fail_hold_active_ && !stale_alt_req) {
+            try_transition(in.req_mode, sticks_centered, in.flags, alt_sample.valid);
+        }
+
+        // 5. ARM state machine (M0 SENSORS strictly locks motors & prevents ARM)
+        const bool pilot_wants_arm = (in.raw_ch[4] >= 1700);
+        if (active_mode_ == FlightMode::M0_SENSORS) {
+            armed_ = false;
+        } else if (!pilot_wants_arm) {
+            armed_ = false;
+            alt_fail_hold_active_ = false;
+            alt_hold_.reset();
+            m3_slewed_thr_ = 1000.0f;
+        } else if (!armed_) {
+            // Rising ARM: require low throttle stick in manual modes, or valid altimeter in M1/M2
+            if (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM) {
+                if (alt_hold_.calibrated() && alt_sample.valid && in.raw_ch[2] < 1050) {
+                    armed_ = true;
+                    alt_hold_.reset();
+                    alt_hold_.synchronize_output(hw_.bf_motor_idle_pwm);
+                }
+            } else if (in.raw_ch[2] < 1050) {
+                armed_ = true;
+                m3_slewed_thr_ = 1000.0f;
+            }
+        }
+
+        // 6. Compute AETR channels according to active mode
+        const float u_roll  = std::clamp((static_cast<float>(in.raw_ch[0]) - 1500.0f) / 500.0f, -1.0f, 1.0f);
+        const float u_pitch = std::clamp((static_cast<float>(in.raw_ch[1]) - 1500.0f) / 500.0f, -1.0f, 1.0f);
+        const float u_yaw   = std::clamp((static_cast<float>(in.raw_ch[3]) - 1500.0f) / 500.0f, -1.0f, 1.0f);
+
+        uint16_t out_roll  = 1500;
+        uint16_t out_pitch = 1500;
+        uint16_t out_thr   = 1000;
+        uint16_t out_yaw   = 1500;
+        int16_t tgt_mm = (in.target_alt_mm >= 200 && in.target_alt_mm <= 800) ? in.target_alt_mm : 500;
+
+        if (!armed_ || active_mode_ == FlightMode::M0_SENSORS) {
+            out_thr = 1000;
+            // Allow stick preview in M0 on R/P/Y while keeping AUX1=1000 & Thr=1000 locked!
+            out_roll  = in.raw_ch[0];
+            out_pitch = in.raw_ch[1];
+            out_yaw   = in.raw_ch[3];
+        } else if (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM) {
+            out_thr = step_altitude_managed_throttle(alt_sample, now_s, tgt_mm * 0.001f);
+
+            // Note: step_altitude_managed_throttle may have transitioned active_mode_ to M3_NORMAL!
+            if (active_mode_ == FlightMode::M1_HOVER) {
+                float cmd_roll_deg  = apply_expo(u_roll, 0.25f) * 8.0f;
+                float cmd_pitch_deg = apply_expo(u_pitch, 0.25f) * 8.0f;
+
+                // Optical Flow P/D drift damping (max +-3.0 deg authority, fades out with stick input)
+                const float h_m = std::max(0.15f, computed_height_m_);
+                if (flow.valid && computed_height_m_ >= 0.15f) {
+                    const float vx = flow.flow_x_rads * h_m;  // +forward (m/s)
+                    const float vy = flow.flow_y_rads * h_m;  // +left (m/s)
+                    const float ax = flow_ax_lpf_.update((vx - prev_vx_) / safe_dt, safe_dt);
+                    const float ay = flow_ay_lpf_.update((vy - prev_vy_) / safe_dt, safe_dt);
+                    prev_vx_ = vx;
+                    prev_vy_ = vy;
+
+                    const float stick_fade_p = std::clamp(1.0f - std::abs(u_pitch) / 0.25f, 0.0f, 1.0f);
+                    const float stick_fade_r = std::clamp(1.0f - std::abs(u_roll)  / 0.25f, 0.0f, 1.0f);
+                    const float trim_pitch = std::clamp(-(4.0f * vx + 0.6f * ax), -3.0f, 3.0f) * stick_fade_p;
+                    const float trim_roll  = std::clamp(+(4.0f * vy + 0.6f * ay), -3.0f, 3.0f) * stick_fade_r;
+                    cmd_pitch_deg = std::clamp(cmd_pitch_deg + trim_pitch, -8.0f, 8.0f);
+                    cmd_roll_deg  = std::clamp(cmd_roll_deg  + trim_roll,  -8.0f, 8.0f);
+                } else {
+                    prev_vx_ = prev_vy_ = 0.0f;
+                }
+
+                out_roll  = desired_tilt_deg_to_pwm(cmd_roll_deg, hw_.bf_angle_limit_deg);
+                out_pitch = desired_tilt_deg_to_pwm(cmd_pitch_deg, hw_.bf_angle_limit_deg);
+                const float yaw_scale = 45.0f / hw_.bf_max_yaw_rate_dps;
+                out_yaw   = static_cast<uint16_t>(std::lround(1500.0f + 500.0f * u_yaw * yaw_scale));
+            } else if (active_mode_ == FlightMode::M2_CALM) {
+                const float cmd_roll_deg  = apply_expo(u_roll, 0.30f) * 15.0f;
+                const float cmd_pitch_deg = apply_expo(u_pitch, 0.30f) * 15.0f;
+                out_roll  = desired_tilt_deg_to_pwm(cmd_roll_deg, hw_.bf_angle_limit_deg);
+                out_pitch = desired_tilt_deg_to_pwm(cmd_pitch_deg, hw_.bf_angle_limit_deg);
+                const float yaw_scale = 90.0f / hw_.bf_max_yaw_rate_dps;
+                out_yaw   = static_cast<uint16_t>(std::lround(1500.0f + 500.0f * apply_expo(u_yaw, 0.20f) * yaw_scale));
+            }
+        }
+
+        if (armed_ && active_mode_ == FlightMode::M3_NORMAL) {
+            // Throttle expo + slew <= 300 us/s (also handles bumpless ramp from saved hover after ALT FAIL!)
+            const float raw_t = std::clamp((static_cast<float>(in.raw_ch[2]) - 1000.0f) / 1000.0f, 0.0f, 1.0f);
+            // Gentle mid-stick expo centered at 0.35
+            const float target_thr = 1000.0f + 1000.0f * (0.85f * raw_t + 0.15f * raw_t * raw_t);
+            const float max_delta = 300.0f * safe_dt;
+            m3_slewed_thr_ = std::clamp(target_thr, m3_slewed_thr_ - max_delta, m3_slewed_thr_ + max_delta);
+            out_thr = static_cast<uint16_t>(std::lround(std::clamp(m3_slewed_thr_, 1000.0f, 2000.0f)));
+
+            const float cmd_roll_deg  = apply_expo(u_roll, 0.25f) * 25.0f;
+            const float cmd_pitch_deg = apply_expo(u_pitch, 0.25f) * 25.0f;
+            out_roll  = desired_tilt_deg_to_pwm(cmd_roll_deg, hw_.bf_angle_limit_deg);
+            out_pitch = desired_tilt_deg_to_pwm(cmd_pitch_deg, hw_.bf_angle_limit_deg);
+            out_yaw   = static_cast<uint16_t>(std::lround(1500.0f + 500.0f * apply_expo(u_yaw, 0.20f)));
+
+            // Live hover_pwm calibration estimator in M3 when |vz| < 0.10 m/s above ground effect
+            const float cos_tilt = std::cos(alt_sample.roll_rad) * std::cos(alt_sample.pitch_rad);
+            const float h_now = (alt_sample.slant_range_m + 0.018f) * cos_tilt;
+            computed_height_m_ = alt_sample.valid ? h_now : 0.0f;
+            if (alt_sample.valid && h_now >= 0.20f && cos_tilt >= 0.85f &&
+                std::abs(alt_kalman_vz_mps) < 0.10f && m3_slewed_thr_ >= 1120.0f) {
+                if (hover_est_samples_ == 0) {
+                    hover_est_f_ = m3_slewed_thr_;
+                } else {
+                    hover_est_f_ += 0.04f * (m3_slewed_thr_ - hover_est_f_);
+                }
+                if (hover_est_samples_ < 65535) ++hover_est_samples_;
+            }
+        } else if (armed_ && active_mode_ == FlightMode::M4_UNLIMITED) {
+            out_roll  = in.raw_ch[0];
+            out_pitch = in.raw_ch[1];
+            out_thr   = in.raw_ch[2];
+            out_yaw   = in.raw_ch[3];
+            m3_slewed_thr_ = static_cast<float>(out_thr);
+        } else if (armed_ && active_mode_ == FlightMode::M5_AUTO) {
+            // CommandGate lease verification (max 40 ms TTL, matching sensor sequence)
+            const uint32_t now_us = static_cast<uint32_t>(now_s * 1e6f);
+            const uint32_t age_ms = (now_us - auto_in.received_us) / 1000u;
+            const bool lease_ok = auto_in.valid &&
+                                  (auto_in.ttl_ms > 0 && auto_in.ttl_ms <= 40) &&
+                                  (age_ms <= auto_in.ttl_ms) &&
+                                  (latest_telem_seq - auto_in.sensor_seq_echo <= 2);
+            if (!lease_ok) {
+                set_mode(FlightMode::M2_CALM, ModeReason::AUTO_LEASE_EXPIRED);
+                out_thr = step_altitude_managed_throttle(alt_sample, now_s, 0.50f);
+                out_roll = out_pitch = out_yaw = 1500;
+            } else {
+                // Policy order TRPY -> CRSF AETR, throttle owned exclusively by AltitudeHold
+                out_thr   = step_altitude_managed_throttle(alt_sample, now_s, 0.50f);
+                out_roll  = std::clamp<uint16_t>(auto_in.trpy_pwm[1], 1000, 2000);
+                out_pitch = std::clamp<uint16_t>(auto_in.trpy_pwm[2], 1000, 2000);
+                out_yaw   = std::clamp<uint16_t>(auto_in.trpy_pwm[3], 1000, 2000);
+            }
+        }
+
+        if (!armed_) {
+            const float cos_t = std::cos(alt_sample.roll_rad) * std::cos(alt_sample.pitch_rad);
+            computed_height_m_ = alt_sample.valid ? ((alt_sample.slant_range_m + 0.018f) * cos_t) : 0.0f;
+        }
+
+        ModeStepOutput out{};
+        out.crsf_ch[0] = std::clamp<uint16_t>(out_roll, 1000, 2000);
+        out.crsf_ch[1] = std::clamp<uint16_t>(out_pitch, 1000, 2000);
+        out.crsf_ch[2] = armed_ ? std::clamp<uint16_t>(out_thr, 1000, 2000) : 1000;
+        out.crsf_ch[3] = std::clamp<uint16_t>(out_yaw, 1000, 2000);
+        out.crsf_ch[4] = armed_ ? 1900 : 1000;                 // AUX1 = ARM
+        out.crsf_ch[5] = hw_.bf_aux2_angle_pwm;                // AUX2 = 1900 (pure ANGLE, outside HORIZON!)
+        out.crsf_ch[6] = 1000;
+        out.crsf_ch[7] = 1000;
+        out.active_mode = active_mode_;
+        out.prev_mode = prev_mode_;
+        out.reason = reason_;
+        out.armed = armed_;
+        out.kill_latched = kill_latched_;
+        out.alt_fail_hold = alt_fail_hold_active_;
+        out.alt_fail_manual_latch = alt_fail_manual_latch_;
+        out.target_height_mm = tgt_mm;
+        out.computed_height_mm = static_cast<int16_t>(std::lround(computed_height_m_ * 1000.0f));
+        out.hover_est_pwm = (hover_est_samples_ > 0) ? static_cast<uint16_t>(std::lround(hover_est_f_)) : 0;
+        out.hover_est_samples = hover_est_samples_;
+        return out;
+    }
+
+    const AltitudeHold& altitude_hold() const { return alt_hold_; }
+
+private:
+    void set_mode(FlightMode next, ModeReason why) {
+        if (next != active_mode_) {
+            prev_mode_ = active_mode_;
+            active_mode_ = next;
+        }
+        reason_ = why;
+    }
+
+    void force_disarm(ModeReason why) {
+        armed_ = false;
+        alt_fail_hold_active_ = false;
+        alt_hold_.reset();
+        m3_slewed_thr_ = 1000.0f;
+        reason_ = why;
+    }
+
+    ModeStepOutput build_disarmed_output() const {
+        ModeStepOutput out{};
+        out.crsf_ch[0] = 1500;
+        out.crsf_ch[1] = 1500;
+        out.crsf_ch[2] = 1000;
+        out.crsf_ch[3] = 1500;
+        out.crsf_ch[4] = 1000;
+        out.crsf_ch[5] = hw_.bf_aux2_angle_pwm;
+        out.crsf_ch[6] = 1000;
+        out.crsf_ch[7] = 1000;
+        out.active_mode = active_mode_;
+        out.prev_mode = prev_mode_;
+        out.reason = reason_;
+        out.armed = false;
+        out.kill_latched = kill_latched_;
+        out.alt_fail_hold = false;
+        out.alt_fail_manual_latch = alt_fail_manual_latch_;
+        out.hover_est_pwm = (hover_est_samples_ > 0) ? static_cast<uint16_t>(std::lround(hover_est_f_)) : 0;
+        out.hover_est_samples = hover_est_samples_;
+        return out;
+    }
+
+    void try_transition(FlightMode req, bool sticks_centered, uint8_t flags, bool alt_valid) {
+        const bool more_restrictive = mode_restrictiveness_rank(req) < mode_restrictiveness_rank(active_mode_);
+
+        // Entering M0 while armed is disallowed unless disarmed (don't drop out of sky on mode key!)
+        if (req == FlightMode::M0_SENSORS && armed_) {
+            return;
+        }
+
+        // M1 / M2 / M5 require calibrated hover_pwm (and valid altimeter if armed)!
+        if (req == FlightMode::M1_HOVER || req == FlightMode::M2_CALM || req == FlightMode::M5_AUTO) {
+            if (!alt_hold_.calibrated()) {
+                reason_ = ModeReason::DENY_NO_HOVER_CAL;
+                return;
+            }
+            if (armed_ && !alt_valid) {
+                reason_ = ModeReason::ALT_FAIL_FALLBACK_M3;
+                return;
+            }
+        }
+
+        // M5 AUTO disabled unless explicitly unlocked
+        if (req == FlightMode::M5_AUTO && !(flags & protocol::kRcFlagEnableAuto)) {
+            reason_ = ModeReason::DENY_AUTO_DISABLED;
+            last_denied_req_ = req;
+            return;
+        }
+
+        // M4 UNLIMITED requires explicit button combo flag
+        if (req == FlightMode::M4_UNLIMITED && !(flags & protocol::kRcFlagM4UnlockCombo)) {
+            reason_ = ModeReason::DENY_M4_COMBO_REQUIRED;
+            last_denied_req_ = req;
+            return;
+        }
+
+        // Upward transitions (or M3 -> M1/M2 engagement) require centered sticks;
+        // downward transitions to a more restrictive mode (e.g. M4->M3, M2->M1) are ALWAYS allowed!
+        const bool engaging_alt_from_manual =
+            (active_mode_ == FlightMode::M3_NORMAL || active_mode_ == FlightMode::M4_UNLIMITED) &&
+            (req == FlightMode::M1_HOVER || req == FlightMode::M2_CALM);
+
+        if ((!more_restrictive || engaging_alt_from_manual) && !sticks_centered) {
+            reason_ = ModeReason::DENY_STICKS_NOT_CENTER;
+            last_denied_req_ = req;
+            return;
+        }
+
+        // Bumpless handoff initialization
+        if (req == FlightMode::M1_HOVER || req == FlightMode::M2_CALM) {
+            alt_fail_manual_latch_ = false;
+            alt_fail_hold_active_ = false;
+            if (active_mode_ != FlightMode::M1_HOVER && active_mode_ != FlightMode::M2_CALM) {
+                alt_hold_.reset();
+                if (armed_) {
+                    alt_hold_.synchronize_output(m3_slewed_thr_);
+                }
+            }
+        } else if (req == FlightMode::M3_NORMAL) {
+            alt_fail_manual_latch_ = false;
+            if (armed_ && (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM)) {
+                m3_slewed_thr_ = alt_hold_.last_pwm();
+            }
+        }
+
+        set_mode(req, ModeReason::USER_REQ);
+    }
+
+    uint16_t step_altitude_managed_throttle(const AltitudeSample& alt_sample,
+                                            float now_s,
+                                            float target_height_m) {
+        if (!alt_fail_hold_active_) {
+            const AltitudeCommand cmd = alt_hold_.update(alt_sample, now_s, target_height_m, true, true);
+            if (cmd.ok) {
+                computed_height_m_ = cmd.height_m;
+                saved_hover_pwm_ = cmd.throttle_pwm;
+                m3_slewed_thr_ = cmd.throttle_pwm;
+                return static_cast<uint16_t>(std::lround(cmd.throttle_pwm));
+            }
+            // Altimeter faulted! Latch saved hover PWM and hold for 1.0 s before M3 fallback.
+            alt_fail_hold_active_ = true;
+            alt_fail_start_s_ = now_s;
+            saved_hover_pwm_ = (saved_hover_pwm_ >= hw_.bf_motor_idle_pwm)
+                                   ? saved_hover_pwm_
+                                   : alt_hold_.hover_pwm();
+            reason_ = ModeReason::ALT_FAIL_HOLD_1S;
+        }
+
+        if ((now_s - alt_fail_start_s_) < 1.0f) {
+            return static_cast<uint16_t>(std::lround(saved_hover_pwm_));
+        }
+
+        // 1.0 s hold complete -> bumpless transition to M3 NORMAL starting at saved_hover_pwm_!
+        alt_fail_hold_active_ = false;
+        alt_fail_manual_latch_ = true;
+        alt_fail_ack_ = false;
+        m3_slewed_thr_ = saved_hover_pwm_;
+        set_mode(FlightMode::M3_NORMAL, ModeReason::ALT_FAIL_FALLBACK_M3);
+        return static_cast<uint16_t>(std::lround(m3_slewed_thr_));
+    }
+
+    config::FlightHardwareConfig hw_;
+    AltitudeHold alt_hold_{};
+    filters::PT1Filter flow_ax_lpf_;
+    filters::PT1Filter flow_ay_lpf_;
+
+    FlightMode active_mode_ = FlightMode::M0_SENSORS;
+    FlightMode prev_mode_ = FlightMode::M0_SENSORS;
+    FlightMode last_denied_req_ = FlightMode::M0_SENSORS;
+    ModeReason reason_ = ModeReason::BOOT;
+
+    bool armed_ = false;
+    bool kill_latched_ = false;
+    bool alt_fail_hold_active_ = false;
+    bool alt_fail_manual_latch_ = false;
+    bool alt_fail_ack_ = false;
+
+    float alt_fail_start_s_ = 0.0f;
+    float saved_hover_pwm_ = 1000.0f;
+    float m3_slewed_thr_ = 1000.0f;
+    float computed_height_m_ = 0.0f;
+    float prev_vx_ = 0.0f;
+    float prev_vy_ = 0.0f;
+
+    float hover_est_f_ = 0.0f;
+    uint16_t hover_est_samples_ = 0;
+};
+
+} // namespace control
+} // namespace chong_fly
