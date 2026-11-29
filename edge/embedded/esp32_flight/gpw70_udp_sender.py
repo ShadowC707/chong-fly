@@ -188,12 +188,12 @@ def unpack_flight_telem(data: bytes) -> dict | None:
         "hover_est_pwm": fields[11],
         "hover_est_samples": fields[12],
         "target_height_mm": fields[13],
-        "vbat": fields[52] / 100.0,
-        "amps": fields[53] / 100.0,
-        "mah": fields[54],
-        "alt_height_m": fields[56] / 1000.0,
-        "alt_vz_mps": fields[57] / 1000.0,
-        "flow_squal": fields[63],
+        "vbat": fields[49] / 100.0,
+        "amps": fields[50] / 100.0,
+        "mah": fields[51],
+        "alt_height_m": fields[53] / 1000.0,
+        "alt_vz_mps": fields[54] / 1000.0,
+        "flow_squal": fields[60],
     }
 
 
