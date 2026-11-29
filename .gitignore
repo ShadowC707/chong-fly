@@ -88,3 +88,9 @@ reports/
 /LLM_Context.txt
 /export-context.ps1
 /scripts/export_sitl_context.ps1
+
+# Embedded secrets, PlatformIO build artifacts, Python caches, and bench logs
+**/secrets.h
+**/.pio/
+**/__pycache__/
+/logs/
