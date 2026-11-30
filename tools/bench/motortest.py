@@ -41,21 +41,78 @@ from pathlib import Path
 from typing import Any
 
 try:
-    import serial
+    import serial  # type: ignore[import-untyped]
 except ImportError:
-    print(
-        "[ERR] pyserial is not installed in this Python environment.\n"
-        "      Run with: ~/.platformio/penv/bin/python tools/bench/motortest.py ...",
-        file=sys.stderr,
-    )
-    sys.exit(1)
+    serial = None
+
+
+class _PosixRawSerial:
+    """Minimal pyserial-compatible POSIX raw serial port fallback (zero external deps)."""
+
+    def __init__(self, port: str, baud: int = 115200, timeout: float = 0.05, write_timeout: float = 0.2) -> None:
+        import fcntl
+        self._fcntl = fcntl
+        self.port = port
+        self.timeout = timeout
+        self._fd: int | None = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        tty.setraw(self._fd)
+        attrs = termios.tcgetattr(self._fd)
+        bconst = getattr(termios, f"B{baud}", termios.B115200)
+        attrs[4] = bconst
+        attrs[5] = bconst
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+        termios.tcflush(self._fd, termios.TCIOFLUSH)
+
+    @property
+    def is_open(self) -> bool:
+        return self._fd is not None
+
+    @property
+    def in_waiting(self) -> int:
+        if self._fd is None:
+            return 0
+        buf = struct.pack("I", 0)
+        res = self._fcntl.ioctl(self._fd, termios.FIONREAD, buf)
+        return struct.unpack("I", res)[0]
+
+    def reset_input_buffer(self) -> None:
+        if self._fd is not None:
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+
+    def write(self, data: bytes) -> int:
+        if self._fd is None:
+            raise RuntimeError("Serial closed")
+        return os.write(self._fd, data)
+
+    def flush(self) -> None:
+        pass
+
+    def read(self, size: int = 1) -> bytes:
+        if self._fd is None:
+            return b""
+        r, _, _ = select.select([self._fd], [], [], self.timeout)
+        if not r:
+            return b""
+        try:
+            return os.read(self._fd, max(1, size))
+        except BlockingIOError:
+            return b""
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
 
 
 # ── Constants ────────────────────────────────────────────────────────────────
+MSP_ADVANCED_CONFIG = 90
 MSP_STATUS_EX = 150
 MSP_MOTOR = 104
 MSP_ANALOG = 110
 MSP_BATTERY_STATE = 130
+MSP_MOTOR_CONFIG = 131
 MSP_MOTOR_TELEMETRY = 139
 MSP_SET_MOTOR = 214
 
@@ -128,6 +185,11 @@ class MotorResult:
     vbat_sag_v: float
     amps_avg_a: float
     amps_max_a: float
+    erpm_avg: float = 0.0
+    erpm_min: int = 0
+    erpm_max: int = 0
+    erpm_std: float = 0.0
+    stutter_samples: int = 0
     dev_vs_mean_pct: float | None = None
     flag_outlier: bool = False
     aborted_reason: str = ""
@@ -140,10 +202,13 @@ class MspClient:
         self.port = port
         self.baud = baud
         self._lock = threading.Lock()
-        self._ser: serial.Serial | None = None
+        self._ser: Any | None = None
 
     def open(self) -> None:
-        self._ser = serial.Serial(self.port, self.baud, timeout=0.05, write_timeout=0.2)
+        if serial is not None:
+            self._ser = serial.Serial(self.port, self.baud, timeout=0.02, write_timeout=0.2)
+        else:
+            self._ser = _PosixRawSerial(self.port, self.baud, timeout=0.02, write_timeout=0.2)
         time.sleep(0.05)
 
     def close(self) -> None:
@@ -259,6 +324,93 @@ class MspClient:
             rpm, inv, _temp, _v, _curr, _cons = struct.unpack_from("<IHBHHH", pl, off)
             res.append((rpm, inv / 100.0))
         return res
+
+    def read_fc_motor_config(self) -> dict[str, Any]:
+        """Read-only query of MSP_MOTOR_CONFIG (131) + MSP_ADVANCED_CONFIG (90)."""
+        mc = self.request(MSP_MOTOR_CONFIG)
+        ac = self.request(MSP_ADVANCED_CONFIG)
+        if not mc or len(mc) < 9:
+            raise RuntimeError("Failed to read MSP_MOTOR_CONFIG (131)")
+        min_thr, max_thr, min_cmd = struct.unpack_from("<HHH", mc, 0)
+        motor_count = int(mc[6])
+        motor_poles = int(mc[7])
+        dshot_bidir = bool(mc[8])
+
+        motor_idle = 550
+        motor_pwm_proto = 0
+        if ac and len(ac) >= 8:
+            _gd, _pd, _unsync, motor_pwm_proto, _rate, motor_idle = struct.unpack_from("<BBBBHH", ac, 0)
+
+        idle_pwm_us = int(round(1000.0 + motor_idle / 10.0))
+        return {
+            "motor_idle": int(motor_idle),
+            "idle_pwm_us": idle_pwm_us,
+            "motor_poles": motor_poles,
+            "dshot_bidir": dshot_bidir,
+            "motor_count": motor_count,
+            "motor_pwm_protocol": int(motor_pwm_proto),
+            "min_command": int(min_cmd),
+            "max_throttle": int(max_thr),
+        }
+
+    def poll_telemetry_and_analog(
+        self, include_analog: bool = True, timeout_s: float = 0.08
+    ) -> tuple[list[tuple[int, float]] | None, tuple[float, float, int] | None]:
+        """
+        High-speed pipelined USB query of MSP_MOTOR_TELEMETRY (139) + optional MSP_ANALOG (110)
+        in a single write without tcflush overhead.
+        Returns ([(mech_rpm, dshot_err_pct), ...], (vbat_v, amps_a, mah)).
+        """
+        with self._lock:
+            if self._ser is None or not self._ser.is_open:
+                raise RuntimeError("Serial port is closed")
+            batch = b"$M<\x00\x8b\x8b" + (b"$M<\x00\x6e\x6e" if include_analog else b"")
+            expected = 2 if include_analog else 1
+            self._ser.write(batch)
+            self._ser.flush()
+
+            t0 = time.monotonic()
+            buf = bytearray()
+            got_telem: list[tuple[int, float]] | None = None
+            got_analog: tuple[float, float, int] | None = None
+            got_count = 0
+
+            while got_count < expected and (time.monotonic() - t0) < timeout_s:
+                n = self._ser.in_waiting
+                chunk = self._ser.read(n or 64)
+                if chunk:
+                    buf.extend(chunk)
+                    while True:
+                        idx = buf.find(b"$M>")
+                        if idx == -1 or len(buf) < idx + 5:
+                            break
+                        sz = buf[idx + 3]
+                        c = buf[idx + 4]
+                        if len(buf) < idx + 6 + sz:
+                            break
+                        pl = bytes(buf[idx + 5 : idx + 5 + sz])
+                        rx_cs = buf[idx + 5 + sz]
+                        del buf[: idx + 6 + sz]
+                        calc = sz ^ c
+                        for b in pl:
+                            calc ^= b
+                        if calc != rx_cs:
+                            continue
+                        if c == MSP_MOTOR_TELEMETRY and len(pl) >= 1 + 4 * 13:
+                            res = []
+                            for i in range(4):
+                                off = 1 + i * 13
+                                rpm, inv, *_ = struct.unpack_from("<IHBHHH", pl, off)
+                                res.append((rpm, inv / 100.0))
+                            got_telem = res
+                            got_count += 1
+                        elif c == MSP_ANALOG and len(pl) >= 7:
+                            mah = struct.unpack_from("<H", pl, 1)[0]
+                            amps = struct.unpack_from("<h", pl, 5)[0] / 100.0
+                            vbat = (struct.unpack_from("<H", pl, 7)[0] / 100.0) if len(pl) >= 9 else (pl[0] / 10.0)
+                            got_analog = (vbat, amps, mah)
+                            got_count += 1
+            return got_telem, got_analog
 
 
 class SafetyGuard:
@@ -442,15 +594,19 @@ def run_step(
     duration_s: float,
     cells: int,
     ramp: bool = False,
+    stop_after: bool = True,
+    sample_period_s: float = 0.05,
+    raw_samples_out: list[dict[str, Any]] | None = None,
 ) -> MotorResult:
     pos, direction = MOTOR_META[motor]
     vbat_start, _, _, _ = client.read_battery()
 
+    pole_pairs = MOTOR_POLES_EXPECTED // 2
     rpms: list[int] = []
     errs: list[float] = []
     vbats: list[float] = []
     amps_list: list[float] = []
-    settle_t = 0.25 if ramp else min(0.5, duration_s * 0.25)
+    settle_t = 0.25 if ramp else min(0.35, duration_s * 0.20)
 
     t0 = time.monotonic()
     step = 0
@@ -486,6 +642,20 @@ def run_step(
 
             if telem is not None:
                 rpm, err_pct = telem[motor - 1]
+                erpm = rpm * pole_pairs
+                if raw_samples_out is not None:
+                    raw_samples_out.append({
+                        "ts_mono_s": round(time.monotonic(), 4),
+                        "step_elapsed_s": round(elapsed, 4),
+                        "motor": motor,
+                        "position": pos,
+                        "throttle": cmd_val,
+                        "rpm": rpm,
+                        "erpm": erpm,
+                        "dshot_err_pct": round(err_pct, 2),
+                        "vbat_v": round(vb, 2),
+                        "amps_a": round(amps, 2),
+                    })
                 if elapsed >= settle_t:
                     rpms.append(rpm)
                     errs.append(err_pct)
@@ -494,22 +664,27 @@ def run_step(
                     amps_list.append(amps)
                 print(
                     f"\r  M{motor} ({pos} {direction}) t={elapsed:4.1f}/{duration_s:.1f}s "
-                    f"cmd={cmd_val:4d} RPM={rpm:5d} err={err_pct:4.2f}% "
-                    f"vbat={vb:5.2f}V ({(vb/cells if cells else 0):4.2f}V/c) I={amps:5.2f}A   ",
+                    f"cmd={cmd_val:4d} eRPM={erpm:6d} (RPM={rpm:5d}) err={err_pct:4.2f}% "
+                    f"vbat={vb:5.2f}V I={amps:5.2f}A   ",
                     end="",
                     flush=True,
                 )
 
             step += 1
-            dt = (t0 + step * 0.12) - time.monotonic()
+            dt = (t0 + step * sample_period_s) - time.monotonic()
             if dt > 0:
                 time.sleep(dt)
     finally:
         guard.set_motor_active(False)
-        client.stop_all_motors(repeats=3)
+        if stop_after or guard.abort_event.is_set():
+            client.stop_all_motors(repeats=3)
         print()
 
     vbat_min = min(vbats) if vbats else vbat_start
+    erpms = [r * pole_pairs for r in rpms]
+    erpm_avg = sum(erpms) / len(erpms) if erpms else 0.0
+    erpm_std = (sum((x - erpm_avg) ** 2 for x in erpms) / len(erpms)) ** 0.5 if len(erpms) > 1 else 0.0
+    stutters = sum(1 for x in erpms if (erpm_avg >= 1500 and x < 0.80 * erpm_avg) or x == 0)
     return MotorResult(
         motor=motor,
         position=pos,
@@ -527,6 +702,11 @@ def run_step(
         vbat_sag_v=round(max(0.0, vbat_start - vbat_min), 2),
         amps_avg_a=round(sum(amps_list) / len(amps_list), 2) if amps_list else 0.0,
         amps_max_a=round(max(amps_list), 2) if amps_list else 0.0,
+        erpm_avg=round(erpm_avg, 0),
+        erpm_min=min(erpms) if erpms else 0,
+        erpm_max=max(erpms) if erpms else 0,
+        erpm_std=round(erpm_std, 0),
+        stutter_samples=stutters,
         aborted_reason=guard.abort_reason if guard.abort_event.is_set() else "",
     )
 
@@ -577,6 +757,32 @@ def print_summary_table(results: list[MotorResult], baseline: dict[int, float] |
         )
 
 
+def print_steps_table(results: list[MotorResult]) -> None:
+    print("\n=== STEP-LADDER SUMMARY (motor_poles=12: eRPM = 6 × RPM) ===")
+    hdr = (
+        f"{'Motor':<10} {'Step':>5} {'eRPM avg':>9} {'eRPM min..max':>16} {'±std':>7} "
+        f"{'RPM avg':>8} {'I avg/max':>11} {'DShot err avg/max':>18} {'Stutters':>8}  Status"
+    )
+    print(hdr)
+    print("-" * len(hdr))
+    for r in results:
+        flags = []
+        if r.erpm_avg < 1500:
+            flags.append("NO_SPIN/STALL")
+        elif r.stutter_samples > 0 or (r.erpm_std / max(1.0, r.erpm_avg)) > 0.08:
+            flags.append("TEARING/STUTTER")
+        if r.dshot_err_max_pct > 1.0:
+            flags.append("DSHOT_ERR")
+        status = ", ".join(flags) if flags else "SMOOTH"
+        print(
+            f"M{r.motor} ({r.position:<2})   {r.throttle:5d} {r.erpm_avg:9.0f} "
+            f"{r.erpm_min:7d}..{r.erpm_max:<7d} {r.erpm_std:7.0f} {r.rpm_avg:8.1f} "
+            f"{r.amps_avg_a:4.2f}/{r.amps_max_a:4.2f}A "
+            f"{r.dshot_err_avg_pct:6.2f}% / {r.dshot_err_max_pct:5.2f}% "
+            f"{r.stutter_samples:8d}  {status}"
+        )
+
+
 def _add_common_args(p: argparse.ArgumentParser, suppress_defaults: bool = False) -> None:
     d_none = argparse.SUPPRESS if suppress_defaults else None
     d_false = argparse.SUPPRESS if suppress_defaults else False
@@ -588,8 +794,8 @@ def _add_common_args(p: argparse.ArgumentParser, suppress_defaults: bool = False
         help="Propellers-mounted safety profile (default throttle 1150, hard max 1250, step <= 3.0 s)",
     )
     p.add_argument("--throttle", "-t", type=int, default=d_none, help="Target throttle (default: 1150 with --props, 1100 without)")
-    p.add_argument("--time", "-s", type=float, default=d_none, help="Step duration in seconds (default: 3.0 for airflow, 2.0 otherwise; max 3.0 with --props)")
-    p.add_argument("--pause", type=float, default=(argparse.SUPPRESS if suppress_defaults else 1.0), help="Pause between motors in sweep/compare (default: 1.0 s)")
+    p.add_argument("--time", "-s", type=float, default=d_none, help="Step duration in seconds (default: 3.0 for airflow/steps, 2.0 otherwise; max 3.0 with --props)")
+    p.add_argument("--pause", type=float, default=(argparse.SUPPRESS if suppress_defaults else 1.0), help="Pause between motors in sweep/compare/steps (default: 1.0 s)")
     p.add_argument("--baseline", default=d_none, help="Path to previous CSV/JSON log to compare RPM against")
     p.add_argument("--dry-run", action="store_true", default=d_false, help="Show execution plan & pre-flight status without spinning motors")
 
@@ -617,6 +823,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ramp = sub.add_parser("ramp", parents=[sub_common], help="Smoothly ramp motor N: 1000 -> T -> 1000")
     p_ramp.add_argument("motor", type=int, choices=[1, 2, 3, 4], help="Motor number (1=RR, 2=FR, 3=RL, 4=FL)")
 
+    p_steps = sub.add_parser("steps", parents=[sub_common], help="Step-ladder eRPM/current/DShot test across throttle steps")
+    p_steps.add_argument("motors", type=int, nargs="+", choices=[1, 2, 3, 4], help="Motor numbers (e.g. 3 1)")
+    p_steps.add_argument("--steps", default="1040,1060,1080,1100,1150,1200", help="Comma-separated throttle steps (default: 1040,1060,1080,1100,1150,1200)")
+    p_steps.add_argument("--stop-between-steps", action="store_true", help="Stop at 1000 between steps (default: continuous staircase per motor)")
+
     sub.add_parser("compare", parents=[sub_common], help="Run sweep across all 4 motors + outlier & optional --baseline comparison")
     sub.add_parser("airflow", parents=[sub_common], help="Interactive airflow check: FL->FR->RL->RR, 3s @ 1150, Enter between motors")
     return parser
@@ -629,14 +840,23 @@ def main() -> None:
     # Validate throttle & duration limits
     default_thr = 1150 if (args.props or args.mode == "airflow") else 1100
     throttle = args.throttle if args.throttle is not None else default_thr
-    duration_s = args.time if args.time is not None else (3.0 if args.mode == "airflow" else 2.0)
+    duration_s = args.time if args.time is not None else (3.0 if args.mode in ("airflow", "steps") else 2.0)
     hard_max = 1250 if args.props else 1300
 
-    if throttle < 1000 or throttle > hard_max:
-        parser.error(
-            f"Throttle {throttle} out of allowed range [1000..{hard_max}] "
-            f"({'--props mode' if args.props else 'no-props mode'})."
-        )
+    step_list: list[int] = []
+    if args.mode == "steps":
+        step_list = [int(x.strip()) for x in args.steps.split(",") if x.strip()]
+        if not step_list:
+            parser.error("--steps cannot be empty.")
+        for st in step_list:
+            if st < 1000 or st > hard_max:
+                parser.error(f"Step {st} out of allowed range [1000..{hard_max}].")
+    else:
+        if throttle < 1000 or throttle > hard_max:
+            parser.error(
+                f"Throttle {throttle} out of allowed range [1000..{hard_max}] "
+                f"({'--props mode' if args.props else 'no-props mode'})."
+            )
     if duration_s <= 0:
         parser.error("--time must be > 0.")
     if args.props and duration_s > 3.0:
@@ -644,6 +864,8 @@ def main() -> None:
 
     if args.mode in ("single", "ramp"):
         motors = [args.motor]
+    elif args.mode == "steps":
+        motors = list(args.motors)
     elif args.mode == "airflow":
         motors = list(AIRFLOW_ORDER)
     else:
@@ -654,7 +876,10 @@ def main() -> None:
     print("=== chong-fly motortest.py ===")
     print(f"Mode        : {args.mode} | Motors: {motors}")
     print(f"Safety prof : {'--props (hard max 1250, step <= 3.0s)' if args.props else 'no-props (hard max 1300)'}")
-    print(f"Throttle    : {throttle} us | Step time: {duration_s:.2f} s | Pause: {args.pause:.2f} s")
+    if args.mode == "steps":
+        print(f"Steps       : {step_list} us | Step time: {duration_s:.2f} s | Pause between motors: {args.pause:.2f} s")
+    else:
+        print(f"Throttle    : {throttle} us | Step time: {duration_s:.2f} s | Pause: {args.pause:.2f} s")
     print(f"Port        : {port or 'NOT FOUND (/dev/serial/by-id/*Betaflight*)'}")
     print(f"Baseline    : {args.baseline or 'none'}")
     print(f"Dry-run     : {args.dry_run}")
@@ -665,6 +890,8 @@ def main() -> None:
             pos, direction = MOTOR_META[m]
             if args.mode == "airflow":
                 print(f"  - {AIRFLOW_DESC_UA[m]} -> {throttle} us for {duration_s:.2f} s, then wait Enter")
+            elif args.mode == "steps":
+                print(f"  - Motor {m} ({pos}, {direction}): steps {step_list} x {duration_s:.2f} s each")
             else:
                 kind = f"ramp 1000->{throttle}->1000" if args.mode == "ramp" else f"const {throttle}"
                 print(f"  - Motor {m} ({pos}, expected {direction}): {kind} for {duration_s:.2f} s")
@@ -731,23 +958,47 @@ def main() -> None:
         guard = SafetyGuard(client)
         guard.install()
         results: list[MotorResult] = []
+        raw_samples: list[dict[str, Any]] = []
         print("\n[RUN] Press SPACE / q / Ctrl+C at ANY moment for immediate motor stop!\n")
         try:
             for idx, m in enumerate(motors):
                 if guard.abort_event.is_set():
                     break
-                if args.mode == "airflow":
-                    print(f"\n>>> [{idx + 1}/{len(motors)}] {AIRFLOW_DESC_UA[m]}")
-                res = run_step(
-                    client=client,
-                    guard=guard,
-                    motor=m,
-                    throttle=throttle,
-                    duration_s=duration_s,
-                    cells=cells,
-                    ramp=(args.mode == "ramp"),
-                )
-                results.append(res)
+                if args.mode == "steps":
+                    pos, direction = MOTOR_META[m]
+                    print(f"--- Motor M{m} ({pos}, {direction}) step-ladder: {step_list} x {duration_s:.1f}s ---")
+                    for s_idx, st_thr in enumerate(step_list):
+                        if guard.abort_event.is_set():
+                            break
+                        is_last_step = (s_idx + 1 == len(step_list))
+                        res = run_step(
+                            client=client,
+                            guard=guard,
+                            motor=m,
+                            throttle=st_thr,
+                            duration_s=duration_s,
+                            cells=cells,
+                            ramp=False,
+                            stop_after=(is_last_step or args.stop_between_steps),
+                            sample_period_s=0.04,
+                            raw_samples_out=raw_samples,
+                        )
+                        results.append(res)
+                        if not is_last_step and args.stop_between_steps and not guard.abort_event.is_set():
+                            time.sleep(0.6)
+                else:
+                    if args.mode == "airflow":
+                        print(f"\n>>> [{idx + 1}/{len(motors)}] {AIRFLOW_DESC_UA[m]}")
+                    res = run_step(
+                        client=client,
+                        guard=guard,
+                        motor=m,
+                        throttle=throttle,
+                        duration_s=duration_s,
+                        cells=cells,
+                        ramp=(args.mode == "ramp"),
+                    )
+                    results.append(res)
                 if idx + 1 < len(motors) and not guard.abort_event.is_set():
                     if args.mode == "airflow":
                         next_m = motors[idx + 1]
@@ -765,17 +1016,27 @@ def main() -> None:
             guard.uninstall()
 
         if results:
-            print_summary_table(results, baseline=baseline)
+            if args.mode == "steps":
+                print_steps_table(results)
+            else:
+                print_summary_table(results, baseline=baseline)
             csv_path, json_path = save_logs(
                 mode=args.mode,
                 props=args.props,
-                throttle=throttle,
+                throttle=(step_list[-1] if args.mode == "steps" else throttle),
                 duration_s=duration_s,
                 port=port,
                 cells=cells,
                 results=results,
             )
             print(f"\nLogs saved:\n  CSV : {csv_path}\n  JSON: {json_path}")
+            if raw_samples:
+                samples_csv = csv_path.with_name(csv_path.stem + "_samples.csv")
+                with samples_csv.open("w", encoding="utf-8", newline="") as sf:
+                    sw = csv.DictWriter(sf, fieldnames=list(raw_samples[0].keys()))
+                    sw.writeheader()
+                    sw.writerows(raw_samples)
+                print(f"  RAW : {samples_csv} ({len(raw_samples)} samples)")
         if guard.abort_event.is_set():
             print(f"\n[STOPPED] Aborted due to: {guard.abort_reason}")
             sys.exit(4)
