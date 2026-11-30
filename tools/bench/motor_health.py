@@ -82,22 +82,26 @@ def estimate_plan_duration_s(
     quick: bool = False,
     ceiling_us: int = 1300,
     pause_s: float = 1.0,
+    tests: set[int] | None = None,
 ) -> dict[str, Any]:
     """Computes exact planned test durations for --dry-run."""
+    active_tests = tests if tests is not None else {1, 2, 3, 4, 5}
     steps_up, steps_down = build_step_schedules(quick=quick, ceiling_us=ceiling_us)
     step_dur = 2.0 if quick else 3.0
     n_m = len(motors)
 
-    t1_per_motor = 5 * (1.2 + 0.8)  # 5x (1.2s spin + 0.8s stop) = 10.0s
-    t2_per_motor = len(steps_up) * step_dur
-    t3_per_motor = len(steps_down) * step_dur
-    t4_per_motor = 2.0 + 1.5  # 2.0s spinup @ 1200 + 1.5s coast capture
-    t5_total = 2 * 10.0 + pause_s  # idle (10s) + idle+10 (10s)
+    t1_per_motor = (5 * (1.2 + 0.8)) if (1 in active_tests) else 0.0
+    t2_per_motor = (len(steps_up) * step_dur) if (2 in active_tests) else 0.0
+    t3_per_motor = (len(steps_down) * step_dur) if (3 in active_tests) else 0.0
+    t4_per_motor = (2.0 + 1.5) if (4 in active_tests) else 0.0
+    solo_count = sum(1 for k in (1, 2, 3, 4) if k in active_tests)
+    t5_total = (2 * 10.0 + pause_s) if (5 in active_tests) else 0.0
 
-    solo_total = n_m * (t1_per_motor + t2_per_motor + t3_per_motor + t4_per_motor + 4 * pause_s)
+    solo_total = n_m * (t1_per_motor + t2_per_motor + t3_per_motor + t4_per_motor + solo_count * pause_s)
     total_s = solo_total + t5_total
     return {
         "motors": motors,
+        "tests": sorted(active_tests),
         "step_duration_s": step_dur,
         "steps_up": steps_up,
         "steps_down": steps_down,
@@ -106,7 +110,7 @@ def estimate_plan_duration_s(
         "test3_down_s": round(n_m * t3_per_motor, 1),
         "test4_coast_s": round(n_m * t4_per_motor, 1),
         "test5_together_s": round(t5_total, 1),
-        "pauses_s": round(n_m * 4 * pause_s, 1),
+        "pauses_s": round(n_m * solo_count * pause_s, 1),
         "total_s": round(total_s, 1),
     }
 
@@ -658,7 +662,8 @@ def generate_plots(
     ax_time.set_ylabel("тис. eRPM")
     ax_time.set_xlabel("час сходинок вгору, с")
     ax_time.grid(True, color="#dedcd4", lw=0.7)
-    ax_time.legend(loc="upper left", ncol=4, fontsize=9)
+    if ax_time.get_legend_handles_labels()[0]:
+        ax_time.legend(loc="upper left", ncol=4, fontsize=9)
 
     # 2. Mech RPM vs command (UP = solid, DOWN = dashed) -> hysteresis
     for m in tested_motors:
@@ -691,7 +696,8 @@ def generate_plots(
     ax_hyst.set_xlabel("команда, µs")
     ax_hyst.set_ylabel("мех. RPM")
     ax_hyst.grid(True, color="#dedcd4", lw=0.7)
-    ax_hyst.legend(loc="upper left", fontsize=7.8, ncol=2)
+    if ax_hyst.get_legend_handles_labels()[0]:
+        ax_hyst.legend(loc="upper left", fontsize=7.8, ncol=2)
 
     # 3. Current vs command
     for m in tested_motors:
@@ -710,7 +716,8 @@ def generate_plots(
     ax_amps.set_xlabel("команда, µs")
     ax_amps.set_ylabel("струм, А")
     ax_amps.grid(True, color="#dedcd4", lw=0.7)
-    ax_amps.legend(loc="upper left", fontsize=9)
+    if ax_amps.get_legend_handles_labels()[0]:
+        ax_amps.legend(loc="upper left", fontsize=9)
 
     # 4. Heatmap of dropouts (motor x step_up)
     mat = np.zeros((len(tested_motors), len(steps_up_list)), dtype=float)
@@ -786,6 +793,21 @@ def parse_motors_arg(raw: str) -> list[int]:
     return out
 
 
+def parse_tests_arg(raw: str) -> set[int]:
+    out: set[int] = set()
+    for tok in raw.split(","):
+        tok = tok.strip().upper().lstrip("T")
+        if not tok:
+            continue
+        t = int(tok)
+        if t not in (1, 2, 3, 4, 5):
+            raise argparse.ArgumentTypeError(f"Test {t} must be in 1..5")
+        out.add(t)
+    if not out:
+        raise argparse.ArgumentTypeError("--tests cannot be empty")
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="motor_health.py",
@@ -795,6 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--props", action="store_true", help="Props-on tethered mode (ceiling 1250, phrase 'yes, tethered')")
     p.add_argument("--quick", action="store_true", help="Quick profile: 10 us steps, 2.0 s per step")
     p.add_argument("--motors", type=parse_motors_arg, default=[1, 2, 3, 4], help="Comma-separated motors, e.g. 3,1 (default: 1,2,3,4)")
+    p.add_argument("--tests", type=parse_tests_arg, default={1, 2, 3, 4, 5}, help="Comma-separated test subset, e.g. 1,5 (default: 1,2,3,4,5)")
     p.add_argument("--pause", type=float, default=1.0, help="Stop pause between tests/motors in seconds (default: 1.0)")
     p.add_argument("--baseline", type=Path, default=None, help="Compare results against a previous summary/baseline JSON")
     p.add_argument("--save-baseline", type=Path, default=None, help="Save summary JSON to explicit baseline path")
@@ -859,7 +882,7 @@ def main() -> None:
 
     ceiling_us = 1250 if args.props else 1300
     confirm_phrase = "yes, tethered" if args.props else "yes, props removed"
-    plan = estimate_plan_duration_s(args.motors, quick=args.quick, ceiling_us=ceiling_us, pause_s=args.pause)
+    plan = estimate_plan_duration_s(args.motors, quick=args.quick, ceiling_us=ceiling_us, pause_s=args.pause, tests=args.tests)
     port = find_betaflight_port(args.port)
 
     mins = int(plan["total_s"] // 60)
@@ -869,7 +892,7 @@ def main() -> None:
     print(f"Safety mode  : {'--props (strict ceiling 1250 us, tethered)' if args.props else 'NO-PROPS (ceiling 1300 us)'}")
     print(f"Confirm req  : \"{confirm_phrase}\"")
     print(f"Profile      : {'--quick (step 10 us, 2.0 s/step)' if args.quick else 'full (step 5 us, 3.0 s/step)'}")
-    print(f"Motors       : {[MOTOR_LABELS[m] for m in args.motors]}")
+    print(f"Motors       : {[MOTOR_LABELS[m] for m in args.motors]} | Tests: {sorted(args.tests)}")
     print(f"Port         : {port or 'NOT FOUND (/dev/serial/by-id/*Betaflight*)'}")
     print(f"Est duration : {plan['total_s']:.1f} s (~{mins}m {secs:02d}s)")
     print(f"  1) Startup : 5x (1000 -> idle) per motor          [{plan['test1_start_s']:.1f} s]")
@@ -959,66 +982,71 @@ def main() -> None:
                 if guard.abort_event.is_set():
                     break
                 label = MOTOR_LABELS[m]
-                print(f"=== [{label}] Solo Tests 1..4 ===")
+                solo_active = [k for k in (1, 2, 3, 4) if k in args.tests]
+                if solo_active:
+                    print(f"=== [{label}] Solo Tests {solo_active} ===")
 
                 # Test 1: 5x startup 1000 -> idle_us
                 startup_runs = []
-                for rep in range(1, 6):
-                    if guard.abort_event.is_set():
-                        break
-                    runner.full_stop_pause(0.8)
-                    cmds = [1000] * 8
-                    cmds[m - 1] = idle_us
-                    win = runner.capture_window(
-                        "start_idle", rep, cmds, duration_s=1.2, focus_motor=m,
-                        status_prefix=f"{label} T1-start#{rep}@{idle_us}",
-                    )
-                    res_st = analyze_startup_attempt(
-                        [float(r["step_t_s"]) for r in win],
-                        [float(r[f"rpm{m}"]) for r in win],
-                        [float(r[f"erpm{m}"]) for r in win],
-                        cmd_us=idle_us,
-                    )
-                    startup_runs.append(res_st)
-                print()
-                runner.full_stop_pause(args.pause)
+                if 1 in args.tests:
+                    for rep in range(1, 6):
+                        if guard.abort_event.is_set():
+                            break
+                        runner.full_stop_pause(0.8)
+                        cmds = [1000] * 8
+                        cmds[m - 1] = idle_us
+                        win = runner.capture_window(
+                            "start_idle", rep, cmds, duration_s=1.2, focus_motor=m,
+                            status_prefix=f"{label} T1-start#{rep}@{idle_us}",
+                        )
+                        res_st = analyze_startup_attempt(
+                            [float(r["step_t_s"]) for r in win],
+                            [float(r[f"rpm{m}"]) for r in win],
+                            [float(r[f"erpm{m}"]) for r in win],
+                            cmd_us=idle_us,
+                        )
+                        startup_runs.append(res_st)
+                    print()
+                    runner.full_stop_pause(args.pause)
 
                 # Test 2: Steps UP (continuous staircase)
                 up_raw_by_cmd: list[tuple[int, float, list[dict[str, Any]]]] = []
-                for st in steps_up:
-                    if guard.abort_event.is_set():
-                        break
-                    vb_st = runner.all_samples[-1]["vbat_v"] if runner.all_samples else vbat
-                    cmds = [1000] * 8
-                    cmds[m - 1] = st
-                    win = runner.capture_window(
-                        "steps_up", 0, cmds, duration_s=step_dur, focus_motor=m,
-                        status_prefix=f"{label} T2-up@{st}",
-                    )
-                    up_raw_by_cmd.append((st, float(vb_st), win))
-                print()
-                runner.full_stop_pause(args.pause)
+                if 2 in args.tests:
+                    for st in steps_up:
+                        if guard.abort_event.is_set():
+                            break
+                        vb_st = runner.all_samples[-1]["vbat_v"] if runner.all_samples else vbat
+                        cmds = [1000] * 8
+                        cmds[m - 1] = st
+                        win = runner.capture_window(
+                            "steps_up", 0, cmds, duration_s=step_dur, focus_motor=m,
+                            status_prefix=f"{label} T2-up@{st}",
+                        )
+                        up_raw_by_cmd.append((st, float(vb_st), win))
+                    print()
+                    runner.full_stop_pause(args.pause)
 
                 # Test 3: Steps DOWN (1200 -> 1040)
                 down_raw_by_cmd: list[tuple[int, float, list[dict[str, Any]]]] = []
-                for st in steps_down:
-                    if guard.abort_event.is_set():
-                        break
-                    vb_st = runner.all_samples[-1]["vbat_v"] if runner.all_samples else vbat
-                    cmds = [1000] * 8
-                    cmds[m - 1] = st
-                    win = runner.capture_window(
-                        "steps_down", 0, cmds, duration_s=step_dur, focus_motor=m,
-                        status_prefix=f"{label} T3-dn@{st}",
-                    )
-                    down_raw_by_cmd.append((st, float(vb_st), win))
-                print()
-                runner.full_stop_pause(args.pause)
+                if 3 in args.tests:
+                    for st in steps_down:
+                        if guard.abort_event.is_set():
+                            break
+                        vb_st = runner.all_samples[-1]["vbat_v"] if runner.all_samples else vbat
+                        cmds = [1000] * 8
+                        cmds[m - 1] = st
+                        win = runner.capture_window(
+                            "steps_down", 0, cmds, duration_s=step_dur, focus_motor=m,
+                            status_prefix=f"{label} T3-dn@{st}",
+                        )
+                        down_raw_by_cmd.append((st, float(vb_st), win))
+                    print()
+                    runner.full_stop_pause(args.pause)
 
                 # Test 4: Coast-down 1200 -> 1000
                 coast_res = {"coastdown_ms": 0.0, "start_rpm": 0.0, "reached_threshold": False}
                 coast_curve: list[list[float]] = []
-                if not guard.abort_event.is_set():
+                if (4 in args.tests) and not guard.abort_event.is_set():
                     cmds_spin = [1000] * 8
                     cmds_spin[m - 1] = min(1200, ceiling_us)
                     runner.capture_window(
@@ -1072,7 +1100,8 @@ def main() -> None:
                     else None
                 )
 
-                coastdowns_ms_map[m] = float(coast_res["coastdown_ms"])
+                if 4 in args.tests:
+                    coastdowns_ms_map[m] = float(coast_res["coastdown_ms"])
                 per_motor_out[str(m)] = {
                     "motor": m,
                     "label": label,
@@ -1091,7 +1120,7 @@ def main() -> None:
                 }
 
             # Test 5: All selected motors together at idle_us and idle_us + 10 for 10s each
-            if not guard.abort_event.is_set():
+            if (5 in args.tests) and not guard.abort_event.is_set():
                 print(f"=== [ALL MOTORS {args.motors}] Test 5: idle ({idle_us}) & idle+10 ({idle_us+10}) x 10s ===")
                 for tag, st_us in [(f"idle_{idle_us}", idle_us), (f"idle+10_{idle_us+10}", idle_us + 10)]:
                     if guard.abort_event.is_set():
