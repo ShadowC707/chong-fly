@@ -1,0 +1,12 @@
+{
+ "obstacle_left": {
+  "lease_ticks": 375,
+  "sha256": "a8805297064bc786f5adb2f1a24e23cc48ce9fabfd13e1c4655192b4abd9cc8c",
+  "ticks": 400
+ },
+ "room_20261025": {
+  "lease_ticks": 373,
+  "sha256": "953db2ec0137cc24f355880a329f11faab55cfc59e71a992b425146ed0bd07da",
+  "ticks": 400
+ }
+}
