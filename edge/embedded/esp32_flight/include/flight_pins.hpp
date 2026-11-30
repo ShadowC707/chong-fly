@@ -1,0 +1,83 @@
+#pragma once
+/**
+ * @file flight_pins.hpp
+ * @brief Unified hardware pinout, UART baud rates, and physical constants for `esp32_flight`.
+ *
+ * Confirmed ESP32-S3 N16R8 wiring:
+ *   - I2C0 (VL53L0X downward altimeter) : SDA=GPIO 9,  SCL=GPIO 8  @ 400 kHz
+ *   - I2C1 (VL53L5CX 8x8 forward ToF)   : SDA=GPIO 4,  SCL=GPIO 5, LPn=GPIO 7 @ 1 MHz (auto-fallback 400 kHz)
+ *   - SPI  (PMW3901 downward opt. flow) : CS=GPIO 10,  MOSI=GPIO 11, SCK=GPIO 12, MISO=GPIO 13, VCC=GPIO 42
+ *   - UART1 (CRSF RC -> AIO UART1)      : RX=GPIO 17,  TX=GPIO 18  @ 420000 baud (50 Hz)
+ *   - UART2 (MSP v1 <-> AIO UART2)      : RX=GPIO 14,  TX=GPIO 6   @ 115200 baud (Variant A tiered schedule)
+ *
+ * Notes:
+ *   - Never use GPIOs 35, 36, 37 (Octal PSRAM/Flash on N16R8).
+ *   - GPIO 16 is physically damaged; GPIOs 15, 21, 38 suspect.
+ */
+
+#include <cstdint>
+
+namespace chong_fly {
+namespace config {
+
+struct FlightHardwareConfig {
+    // USB debug log
+    uint32_t usb_serial_baud = 921600;
+
+    // UART1: CRSF to Betaflight AIO
+    int crsf_rx_pin = 17;
+    int crsf_tx_pin = 18;
+    uint32_t crsf_baud = 420000;
+
+    // UART2: MSP v1 telemetry with Betaflight AIO
+    // Default 115200 (Variant A tiered schedule); can be raised to 460800 later after CRC test.
+    int msp_rx_pin = 14;
+    int msp_tx_pin = 6;
+    uint32_t msp_baud = 115200;
+
+    // Wi-Fi & UDP ports
+    uint32_t sta_connect_timeout_ms = 8000;
+    uint16_t udp_rc_port = 4210;
+    uint16_t udp_logger_port = 4211;  // Secondary port on laptop for flight_logger.py
+
+    // Control loop & failsafe timing
+    uint32_t control_period_ms = 20;  // 50 Hz deterministic control & CRSF loop
+    uint32_t udp_timeout_ms = 200;    // 200 ms Wi-Fi watchdog failsafe -> DISARM
+    uint8_t disarm_burst_frames = 5;  // 5 frames (100 ms) of DISARM before CRSF silence
+
+    // Matched Betaflight configuration constants
+    float bf_motor_idle_pwm = 1070.0f;  // Matches Betaflight `motor_idle = 700` (7.0%)
+    float bf_angle_limit_deg = 25.0f;   // Matches Betaflight `angle_limit = 25` (profile 2)
+    float bf_max_yaw_rate_dps = 170.0f; // Matches Betaflight `yaw_rc_rate=17, yaw_srate=17` (rateprofile 0)
+    uint16_t bf_aux2_angle_pwm = 1900;  // Pure BOXANGLE (900..2100), outside BOXHORIZON (1300..1700)!
+
+    // VL53L0X (I2C0)
+    int l0x_sda_pin = 9;
+    int l0x_scl_pin = 8;
+    uint8_t l0x_addr = 0x29;
+    uint32_t l0x_i2c_hz = 400000;
+    uint16_t l0x_timing_budget_us = 20000;
+
+    // VL53L5CX (I2C1)
+    int l5cx_sda_pin = 4;
+    int l5cx_scl_pin = 5;
+    int l5cx_lpn_pin = 7;
+    uint8_t l5cx_addr = 0x29;
+    uint32_t l5cx_i2c_fast_hz = 1000000;     // 1 MHz primary
+    uint32_t l5cx_i2c_fallback_hz = 400000;  // Automatic fallback on I2C errors
+    uint8_t l5cx_ranging_hz = 15;
+    uint8_t l5cx_sharpener_pct = 5;
+    uint32_t l5cx_xtalk_kcps = 800;
+
+    // PMW3901 (SPI)
+    int pmw_cs_pin = 10;
+    int pmw_mosi_pin = 11;
+    int pmw_sck_pin = 12;
+    int pmw_miso_pin = 13;
+    int pmw_vcc_gpio = 42;
+};
+
+constexpr FlightHardwareConfig kDefaultFlightConfig{};
+
+} // namespace config
+} // namespace chong_fly
