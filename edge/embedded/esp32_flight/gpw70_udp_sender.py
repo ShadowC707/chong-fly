@@ -15,7 +15,7 @@ Features:
       M0 SENSORS   : Motors locked, ARM impossible, sensor stream only (Start = 11)
       M1 HOVER     : AltitudeHold (0.5m +-0.3m), tilt <=8 deg, flow P/D, yaw <=45 deg/s (A = 0)
       M2 CALM      : AltitudeHold, tilt <=15 deg, yaw <=90 deg/s, stick expo (B = 1)
-      M3 NORMAL    : Manual throttle (slew <=300 us/s + expo), tilt <=25 deg, yaw <=170 deg/s (X = 3)
+      M3 NORMAL    : Manual throttle (slew <=1200 us/s + expo), tilt <=25 deg, yaw <=170 deg/s (X = 3)
       M4 UNLIMITED : Full 25 deg ANGLE & full rates, no slew (LB=9 + Y=4 combo!)
       M5 AUTO      : Neural R/P/Y stub + AltitudeHold (disabled unless --enable-auto)
   - Gamepad KILL on Back/Select (`--kill-btn 10`) + Keyboard KILL (`SPACE/k/ESC`).
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import select
 import socket
@@ -52,6 +53,7 @@ RC_FLAG_M4_COMBO = 0x02
 RC_FLAG_SET_HOVER = 0x04
 RC_FLAG_ALT_GAIN_1X = 0x08
 RC_FLAG_ENABLE_AUTO = 0x10
+RC_FLAG_CLEAR_HOVER = 0x20
 
 STATUS_ARMED = 1 << 0
 STATUS_KILL = 1 << 1
@@ -64,6 +66,7 @@ STATUS_HOVER_CAL = 1 << 7
 STATUS_ALT_FAIL_HOLD = 1 << 8
 STATUS_ALT_FAIL_MANUAL = 1 << 9
 STATUS_TOF_400K = 1 << 10
+STATUS_HOVER_NVS = 1 << 12
 
 MODE_NAMES = {
     0: "M0:SENSORS",
@@ -101,13 +104,19 @@ VCELL_NO_ARM = 3.50
 VCELL_LAND_NOW = 3.30
 
 
-def axis_to_us(raw: int, deadband: float = 0.04, invert: bool = False) -> int:
+def axis_to_us(raw: int, deadband: float = 0.04, expo: float = 0.0, invert: bool = False) -> int:
+    """Maps raw stick axis (-32767..+32767) to PWM [1000..2000] with smooth deadband + cubic expo."""
     norm = max(-1.0, min(1.0, raw / 32767.0))
     if invert:
         norm = -norm
-    if abs(norm) < deadband:
-        norm = 0.0
-    return int(round(1500 + norm * 500))
+    db = max(0.0, min(0.45, deadband))
+    if abs(norm) <= db:
+        shaped = 0.0
+    else:
+        u = math.copysign((abs(norm) - db) / (1.0 - db), norm)
+        ex = max(0.0, min(0.80, expo))
+        shaped = u * (1.0 - ex) + (u * u * u) * ex
+    return max(1000, min(2000, int(round(1500.0 + shaped * 500.0))))
 
 
 def throttle_axis_to_us(raw: int, invert: bool = True) -> int:
@@ -163,6 +172,29 @@ def detect_cells(vbat: float, forced_cells: int) -> int:
     return max(1, min(6, int(vbat / VCELL_MAX_DETECT) + 1))
 
 
+TELEM_FRESH_S = 0.5
+
+
+def hover_cmd_block_reason(key: str, telem: dict | None, telem_age_s: float) -> str | None:
+    """
+    Sender-side mirror of the firmware calibration lock (`FlightModeManager::step`, `cal_locked`):
+    SET_HOVER (`h`) / CLEAR_HOVER (`c`) are IGNORED while the ESP is ARMED in any mode except M3
+    (i.e. M1/M2/M4/M5); allowed when disarmed in any mode, or armed in M3.
+
+    Returns None if the key may be sent, else the HUD notice (`"h ignored in M1"`). The mode shown
+    is the one the ESP reports (`mode_id`), not the requested one. Without FRESH telemetry
+    (< `TELEM_FRESH_S`) the ESP state is unknown (and `h` needs its hover estimate anyway), so
+    the key is refused too; the firmware lock remains the authoritative backstop.
+    """
+    if telem is None or telem_age_s >= TELEM_FRESH_S:
+        return f"{key} ignored: no fresh telemetry"
+    armed = bool(int(telem["status_flags"]) & STATUS_ARMED)
+    mode_id = int(telem["mode_id"])
+    if armed and mode_id != 3:
+        return f"{key} ignored in M{mode_id}"
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Chong-Fly M0-M5 Gamepad UDP Sender (`esp32_flight`)")
     parser.add_argument("--js", default="/dev/input/js0", help="Joystick device (default: /dev/input/js0)")
@@ -170,7 +202,8 @@ def main() -> None:
     parser.add_argument("--ip", default="192.168.4.1", help="ESP32-S3 IP (default: 192.168.4.1)")
     parser.add_argument("--port", type=int, default=4210, help="UDP port (default: 4210)")
     parser.add_argument("--cells", type=int, default=0, help="Cell count (0 = auto LiHV 4.40V/cell)")
-    parser.add_argument("--hover-pwm", type=int, default=0, help="Pre-calibrated hover PWM (1120..1750; 0 = uncalibrated)")
+    parser.add_argument("--hover-pwm", type=int, default=0, help="Pre-calibrated hover PWM (1120..1850 -> saved to ESP NVS; 0 = use NVS)")
+    parser.add_argument("--clear-hover", action="store_true", help="Clear saved hover_cal_pwm in ESP32 RAM + NVS on startup")
     parser.add_argument("--alt-gain-1x", action="store_true", help="Use full 1.0x AltitudeHold gains (default: safe 0.5x)")
     parser.add_argument("--enable-auto", action="store_true", help="Allow entering M5 AUTO stub")
 
@@ -194,6 +227,10 @@ def main() -> None:
     parser.add_argument("--axis-pitch", type=int, default=3)
     parser.add_argument("--axis-thr", type=int, default=1)
     parser.add_argument("--axis-yaw", type=int, default=0)
+    parser.add_argument("--yaw-deadband", type=float, default=0.08, help="Yaw stick deadband [0..0.45] (default: 0.08)")
+    parser.add_argument("--yaw-expo", type=float, default=0.30, help="Yaw stick cubic expo [0..0.80] (default: 0.30)")
+    parser.add_argument("--rp-deadband", type=float, default=0.04, help="Roll/Pitch stick deadband [0..0.45] (default: 0.04)")
+    parser.add_argument("--rp-expo", type=float, default=0.0, help="Extra Roll/Pitch expo in sender (default: 0.0)")
     parser.add_argument("--inspect", action="store_true", help="Inspect gamepad buttons/axes without transmitting UDP")
     args = parser.parse_args()
 
@@ -228,11 +265,15 @@ def main() -> None:
 
     req_mode = 0  # Boot in M0 SENSORS
     m4_combo_latched = False
-    hover_cal_pwm = args.hover_pwm if (1120 <= args.hover_pwm <= 1750) else 0
-    send_hover_cal_frames = 10 if hover_cal_pwm > 0 else 0
+    hover_cal_pwm = args.hover_pwm if (1120 <= args.hover_pwm <= 1850) else 0
+    send_hover_cal_frames = 10 if (hover_cal_pwm > 0 and not args.clear_hover) else 0
+    send_clear_hover_frames = 10 if args.clear_hover else 0
 
     telem: dict | None = None
     telem_last_rx = 0.0
+    esp_was_armed = False
+    prev_esp_kill = False
+    arm_req_deadline = 0.0
     last_warn_bell = 0.0
     last_crit_bell = 0.0
     notice_msg = ""
@@ -250,7 +291,12 @@ def main() -> None:
         nonlocal req_mode, m4_combo_latched, armed
         if args.no_gamepad and new_mode != 0:
             return
-        if new_mode == 0 and armed:
+        esp_currently_armed = (
+            telem is not None
+            and (time.monotonic() - telem_last_rx) < 0.5
+            and bool(int(telem["status_flags"]) & STATUS_ARMED)
+        )
+        if new_mode == 0 and (armed or esp_currently_armed):
             flash_notice("DISARM first before M0:SENSORS!")
             return
         if new_mode == 4:
@@ -264,7 +310,7 @@ def main() -> None:
         req_mode = new_mode
 
     def try_toggle_arm() -> None:
-        nonlocal armed
+        nonlocal armed, arm_req_deadline
         if args.no_gamepad:
             return
         thr_now = throttle_axis_to_us(axes.get(args.axis_thr, 32767))
@@ -276,16 +322,21 @@ def main() -> None:
                 return
             telem_fresh = (time.monotonic() - telem_last_rx) < 2.0
             if telem_fresh and telem is not None:
+                sflags = int(telem["status_flags"])
+                if sflags & STATUS_KILL:
+                    flash_notice("ARM BLOCKED: ESP KILL latched! Lower thr & press [r].")
+                    return
                 vbat = float(telem["vbat_v"])
                 cells = detect_cells(vbat, args.cells)
                 vcell = (vbat / cells) if cells > 0 else 0.0
                 if cells > 0 and vcell < VCELL_NO_ARM:
                     flash_notice(f"ARM BLOCKED: {vbat:.2f}V ({vcell:.2f}V/c < {VCELL_NO_ARM:.2f}V)!")
                     return
-                if req_mode in (1, 2) and not (int(telem["status_flags"]) & STATUS_HOVER_CAL):
+                if req_mode in (1, 2) and not (sflags & STATUS_HOVER_CAL):
                     flash_notice("ARM BLOCKED: hover_pwm not calibrated! Fly M3 & press [h].")
                     return
             armed = True
+            arm_req_deadline = time.monotonic() + 0.30
         else:
             armed = False
 
@@ -297,11 +348,12 @@ def main() -> None:
         tty.setcbreak(stdin_fd)
 
     print("=== Chong-Fly M0-M5 Flight Sender (`esp32_flight`, 50 Hz) ===")
-    print("Laptop keys : [SPACE/k/ESC]=KILL | [r]=reset KILL | [0..5]=mode ('$'=M4 combo) | [h]=latch HOVER_EST | [q]=quit")
+    print("Laptop keys : [SPACE/k/ESC]=KILL | [r]=reset KILL | [0..5]=mode ('$'=M4 combo) | [h]=save HOVER_EST | [c]=clear HOVER_CAL (h/c only in M3 or disarmed) | [q]=quit")
     print(
         f"Gamepad btns: KILL={args.kill_btn}(Back/Select) | M0={args.btn_m0}(Start) M1={args.btn_m1} "
         f"M2={args.btn_m2} M3={args.btn_m3} M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis})"
     )
+    print(f"Stick curves: YAW deadband={args.yaw_deadband:.2f} expo={args.yaw_expo:.2f} | R/P deadband={args.rp_deadband:.2f} expo={args.rp_expo:.2f}")
     if csv_path is not None:
         print(f"CSV Logging : {csv_path} (flush 1 Hz)")
     print()
@@ -379,12 +431,25 @@ def main() -> None:
                     elif ch_in == "4":
                         request_mode_change(4, via_combo=False)
                     elif ch_in in ("h", "H"):
-                        if telem is not None and int(telem["hover_est_pwm"]) >= 1120:
+                        blocked = hover_cmd_block_reason("h", telem, time.monotonic() - telem_last_rx)
+                        if blocked:
+                            flash_notice(blocked)  # local hover_cal_pwm / frame counters stay untouched
+                        elif 1120 <= int(telem["hover_est_pwm"]) <= 1850:
                             hover_cal_pwm = int(telem["hover_est_pwm"])
+                            send_clear_hover_frames = 0
                             send_hover_cal_frames = 10
-                            flash_notice(f"Latched HOVER_PWM = {hover_cal_pwm} us!", bell=False)
+                            flash_notice(f"Saved HOVER_PWM = {hover_cal_pwm} us (sender -> NVS)!", bell=False)
                         else:
                             flash_notice("No valid HOVER_EST yet (hover in M3 with |vz|<0.1 m/s)!")
+                    elif ch_in in ("c", "C"):
+                        blocked = hover_cmd_block_reason("c", telem, time.monotonic() - telem_last_rx)
+                        if blocked:
+                            flash_notice(blocked)
+                        else:
+                            hover_cal_pwm = 0
+                            send_hover_cal_frames = 0
+                            send_clear_hover_frames = 10
+                            flash_notice("Cleared HOVER_CAL (RAM + NVS)!", bell=False)
                     elif ch_in in ("q", "Q"):
                         kill_latched = True
                         armed = False
@@ -409,10 +474,10 @@ def main() -> None:
                 aux1 = 1000
                 flags = RC_FLAG_KILL
             else:
-                roll = axis_to_us(axes.get(args.axis_roll, 0))
-                pitch = axis_to_us(axes.get(args.axis_pitch, 0), invert=True)
+                roll = axis_to_us(axes.get(args.axis_roll, 0), deadband=args.rp_deadband, expo=args.rp_expo)
+                pitch = axis_to_us(axes.get(args.axis_pitch, 0), deadband=args.rp_deadband, expo=args.rp_expo, invert=True)
                 thr = throttle_axis_to_us(raw_thr_axis)
-                yaw = axis_to_us(axes.get(args.axis_yaw, 0))
+                yaw = axis_to_us(axes.get(args.axis_yaw, 0), deadband=args.yaw_deadband, expo=args.yaw_expo)
                 aux1 = 1900 if armed else 1000
                 flags = 0
                 if m4_combo_latched and req_mode == 4:
@@ -421,7 +486,10 @@ def main() -> None:
                     flags |= RC_FLAG_ALT_GAIN_1X
                 if args.enable_auto:
                     flags |= RC_FLAG_ENABLE_AUTO
-                if send_hover_cal_frames > 0 and hover_cal_pwm > 0:
+                if send_clear_hover_frames > 0:
+                    flags |= RC_FLAG_CLEAR_HOVER
+                    send_clear_hover_frames -= 1
+                elif send_hover_cal_frames > 0 and hover_cal_pwm > 0:
                     flags |= RC_FLAG_SET_HOVER
                     send_hover_cal_frames -= 1
 
@@ -441,7 +509,7 @@ def main() -> None:
                     link_ok = False
                     armed = False
 
-            # 4. Drain incoming 264-byte FlightTelemUdpPacket (0xCF52) & write CSV rows if --log
+            # 4. Drain incoming 282-byte FlightTelemUdpPacket (0xCF52) & write CSV rows if --log
             gp_btns_str = "|".join(str(k) for k, v in sorted(buttons.items()) if v == 1)
             gp_rt_val = 1 if axes.get(args.arm_axis, -32767) > 16000 else 0
             while True:
@@ -453,9 +521,31 @@ def main() -> None:
                 parsed = decode_telem(raw, rx_mono_us)
                 if parsed is not None:
                     telem = parsed
-                    telem_last_rx = time.monotonic()
+                    now_rx = time.monotonic()
+                    telem_last_rx = now_rx
+                    sflags_rx = int(parsed["status_flags"])
+                    esp_armed = bool(sflags_rx & STATUS_ARMED)
+                    esp_kill = bool(sflags_rx & STATUS_KILL)
+
                     if parsed["reason"] in ("ALT_FAIL_FALLBACK_M3", "STICK_OVERRIDE_TO_M2", "AUTO_LEASE_EXPIRED"):
                         req_mode = int(parsed["mode_id"])
+
+                    # Sync local ARM / KILL state with actual ESP32 telemetry so drone never auto-rearms!
+                    if esp_kill:
+                        armed = False
+                        if not prev_esp_kill:
+                            kill_latched = True
+                            flash_notice(f"ESP KILL LATCHED ({parsed['reason']})! Lower thr & press [r].")
+                    elif armed and not esp_armed:
+                        if esp_was_armed:
+                            armed = False
+                            flash_notice(f"ESP DISARMED ({parsed['reason']})! Re-arm with RT at min thr.")
+                        elif now_rx > arm_req_deadline:
+                            armed = False
+                            flash_notice(f"ARM REJECTED BY ESP ({parsed['reason']})!")
+
+                    esp_was_armed = esp_armed
+                    prev_esp_kill = esp_kill
 
                     if csv_file is not None:
                         csv_row = dict(parsed)
@@ -465,7 +555,7 @@ def main() -> None:
                         csv_row["gp_roll_us"] = roll
                         csv_row["gp_btns"] = gp_btns_str
                         csv_row["gp_rt"] = gp_rt_val
-                        csv_row["kill_latched"] = 1 if kill_latched else 0
+                        csv_row["kill_latched"] = 1 if (kill_latched or esp_kill) else 0
                         csv_row["req_mode"] = req_mode
                         if csv_writer is None:
                             csv_writer = csv.DictWriter(csv_file, fieldnames=list(csv_row.keys()))
@@ -477,7 +567,7 @@ def main() -> None:
                 csv_file.flush()
                 last_csv_flush = now
 
-            # 5. Render live HUD at ~7 Hz
+            # 5. Render live HUD at ~7 Hz (ARMED / KILL driven directly by fresh ESP32 telemetry!)
             if args.inspect and last_pressed_btns:
                 tags = [f"{b}{' (KILL_BTN)' if b == args.kill_btn else ''}" for b in last_pressed_btns]
                 print(f"\n[INSPECT] Pressed button(s): {', '.join(tags)}")
@@ -489,38 +579,64 @@ def main() -> None:
                     active_b = [k for k, v in sorted(buttons.items()) if v == 1]
                     print(f"\r[INSPECT] AXES={axes} | HELD_BTNS={active_b}       ", end="", flush=True)
                 else:
+                    telem_fresh = (now - telem_last_rx) < 0.5 and (telem is not None)
                     if not link_ok:
-                        st = "\033[1;31mNO LINK\033[0m" + ("|KILL" if kill_latched else "")
-                    elif kill_latched:
-                        st = "\033[1;31mKILL!!!\033[0m"
-                    elif armed:
-                        st = "\033[1;32mARMED  \033[0m"
+                        st = "\033[1;31mTX ERR \033[0m"
+                    elif not telem_fresh or telem is None:
+                        st = "\033[1;31mKILL|NT\033[0m" if kill_latched else "\033[1;33mNO TEL \033[0m"
                     else:
-                        st = "DISARM "
+                        sflags_hud = int(telem["status_flags"])
+                        if (sflags_hud & STATUS_KILL) or kill_latched:
+                            st = "\033[1;31mKILL!!!\033[0m"
+                        elif not (sflags_hud & STATUS_LINK_OK):
+                            st = "\033[1;31mRC LOSS\033[0m"
+                        elif sflags_hud & STATUS_ARMED:
+                            st = "\033[1;32mARMED  \033[0m"
+                        elif armed:
+                            st = "\033[1;33mARM REQ\033[0m"
+                        else:
+                            st = "DISARM "
 
-                    telem_fresh = (now - telem_last_rx) < 1.5 and (telem is not None)
                     if telem_fresh and telem is not None:
                         m_id = int(telem["mode_id"])
                         esp_m = MODE_NAMES.get(m_id, f"M{m_id}")
                         rsn = REASON_SHORT.get(str(telem["reason"]), str(telem["reason"]))
                         sflags = int(telem["status_flags"])
+                        esp_armed_now = bool(sflags & STATUS_ARMED)
                         vbat = float(telem["vbat_v"])
                         cells = detect_cells(vbat, args.cells)
                         vcell = (vbat / cells) if cells > 0 else 0.0
-                        bat_s = f"{vbat:5.2f}V({vcell:4.2f}V/c)" if cells > 0 else f"{vbat:4.2f}V"
+                        bat_s = f"{vbat:5.2f}V({vcell:4.2f}V)" if cells > 0 else f"{vbat:4.2f}V"
                         alt_s = f"z={telem['alt_height_m']:4.2f}m"
                         hest = int(telem["hover_est_pwm"])
                         hcal = int(telem["hover_cal_pwm"])
-                        h_s = f"hCal={hcal or '-'} hEst={hest or '-'}"
+                        if sflags & STATUS_HOVER_CAL:
+                            hsrc = "NVS" if (sflags & STATUS_HOVER_NVS) else "sender"
+                            h_s = f"hCal={hcal}({hsrc})" + (f"/{hest}" if hest else "")
+                        else:
+                            h_s = "hCal=-" + (f"/{hest}" if hest else "")
+
+                        loss_tot = int(telem.get("link_loss_total", 0))
+                        loss_arm = int(telem.get("link_loss_while_armed", 0))
+                        gap_max = int(telem.get("max_rc_gap_ms", 0))
+                        gap_1s = int(telem.get("max_rc_gap_1s_ms", 0))
+                        rssi = int(telem.get("wifi_rssi_dbm", -127))
+                        rssi_s = f"{rssi}dBm" if rssi > -127 else "N/A"
+                        rst_s = str(telem.get("reset_reason", "UNKNOWN"))
+                        up_s = int(float(telem.get("uptime_s", 0.0)))
+                        loss_str = f"{loss_tot}({loss_arm})" if loss_arm > 0 else f"{loss_tot}"
+                        rf_s = f"loss={loss_str} gap={gap_max}ms(1s:{gap_1s}) RSSI={rssi_s} rst={rst_s} up={up_s}s"
 
                         alerts = ""
+                        if rst_s in ("BROWNOUT", "PANIC", "INT_WDT", "TASK_WDT", "WDT", "PWR_GLITCH", "CPU_LOCKUP"):
+                            alerts += f" \033[1;33m[RST:{rst_s}]\033[0m"
                         if sflags & (STATUS_ALT_FAIL_HOLD | STATUS_ALT_FAIL_MANUAL):
                             alerts += " \033[1;31m!!! ALT FAIL — MANUAL !!!\033[0m"
                             if now - last_crit_bell >= 0.8:
                                 last_crit_bell = now
                                 sys.stdout.write("\a")
                         if cells > 0:
-                            if armed and vcell < VCELL_LAND_NOW:
+                            if esp_armed_now and vcell < VCELL_LAND_NOW:
                                 alerts += " \033[1;31m!!! СІДАЙ ЗАРАЗ !!!\033[0m"
                                 if now - last_crit_bell >= 1.0:
                                     last_crit_bell = now
@@ -537,13 +653,14 @@ def main() -> None:
                         mode_hud = f"REQ:{MODE_NAMES.get(req_mode, '?')}(WAIT_TELEM)"
                         bat_s = "VBAT=N/A"
                         alt_s = "z=N/A"
-                        h_s = f"hCal={hover_cal_pwm or '-'}"
+                        h_s = f"hCal={hover_cal_pwm}(sender)" if hover_cal_pwm else "hCal=-"
+                        rf_s = "loss=- gap=- RSSI=N/A rst=- up=-"
                         alerts = ""
 
                     note = f" | \033[1;33m{notice_msg}\033[0m" if now < notice_until else ""
                     print(
-                        f"\r[{st}] {mode_hud:<26} | T={thr:4d} R={roll:4d} P={pitch:4d} Y={yaw:4d} | "
-                        f"{alt_s} {h_s} | {bat_s}{alerts}{note}    ",
+                        f"\r[{st}] {mode_hud:<20} | T={thr:4d} R={roll:4d} P={pitch:4d} Y={yaw:4d} | "
+                        f"{alt_s} {h_s} {bat_s} | {rf_s}{alerts}{note}\033[K",
                         end="",
                         flush=True,
                     )

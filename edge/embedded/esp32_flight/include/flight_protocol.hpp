@@ -12,14 +12,14 @@ namespace protocol {
 
 static constexpr uint16_t kLegacyRcMagic   = 0xCF50;  // 22-byte legacy RC packet
 static constexpr uint16_t kFlightRcMagic   = 0xCF54;  // 31-byte M0-M5 RC + calibration packet
-static constexpr uint16_t kAutoSetptMagic  = 0xCF53;  // 20-byte M5 AUTO neural setpoint lease
-static constexpr uint16_t kFlightTelemMagic = 0xCF52; // 264-byte full flight + sensor telemetry
+static constexpr uint16_t kAutoSetptMagic  = 0xCF53;  // 18-byte M5 AUTO neural setpoint lease
+static constexpr uint16_t kFlightTelemMagic = 0xCF52; // 282-byte full flight + sensor + link telemetry
 
 enum class FlightMode : uint8_t {
     M0_SENSORS   = 0,  // Motors locked, ARM impossible, sensor stream only
     M1_HOVER     = 1,  // AltitudeHold (0.5m +-0.3m), tilt <= 8 deg, flow P/D damping, yaw <= 45 deg/s
     M2_CALM      = 2,  // AltitudeHold, tilt <= 15 deg, yaw <= 90 deg/s, stick expo
-    M3_NORMAL    = 3,  // Manual throttle slew <= 300 us/s + expo, tilt <= 25 deg, yaw <= 170 deg/s
+    M3_NORMAL    = 3,  // Manual throttle slew <= 1200 us/s + expo, tilt <= 25 deg, yaw <= 170 deg/s
     M4_UNLIMITED = 4,  // Direct pass-through (25 deg ANGLE, full rates, no slew), combo required
     M5_AUTO      = 5,  // Neural R/P/Y + AltitudeHold (disabled stub; stick overrides -> M2)
 };
@@ -46,6 +46,7 @@ static constexpr uint8_t kRcFlagM4UnlockCombo = 0x02;
 static constexpr uint8_t kRcFlagSetHoverPwm   = 0x04;
 static constexpr uint8_t kRcFlagAltGain1x     = 0x08;  // 0 = safe 0.5x kp/kd/ki; 1 = full 1.0x
 static constexpr uint8_t kRcFlagEnableAuto    = 0x10;  // Explicit opt-in for M5 AUTO stub
+static constexpr uint8_t kRcFlagClearHoverPwm = 0x20;  // Clear hover_pwm calibration (RAM + NVS)
 
 // Telemetry status flags (`FlightTelemUdpPacket::status_flags`)
 static constexpr uint16_t kStatusArmed              = (1u << 0);
@@ -60,6 +61,7 @@ static constexpr uint16_t kStatusAltFailHold        = (1u << 8);
 static constexpr uint16_t kStatusAltFailManualLatch = (1u << 9);
 static constexpr uint16_t kStatusTofI2c400kFallback = (1u << 10);
 static constexpr uint16_t kStatusAltGain1x          = (1u << 11);
+static constexpr uint16_t kStatusHoverFromNvs       = (1u << 12); // 1 = loaded from NVS, 0 = set by sender
 
 #pragma pack(push, 1)
 
@@ -79,7 +81,7 @@ struct FlightRcUdpPacket {
     uint16_t ch[8];          // AETR1234 [1000..2000]
     uint8_t  req_mode;       // FlightMode (0..5)
     uint8_t  flags;          // kRcFlag*
-    uint16_t hover_cal_pwm;  // Applied when kRcFlagSetHoverPwm is set (1120..1750)
+    uint16_t hover_cal_pwm;  // Applied when kRcFlagSetHoverPwm is set (1120..1850)
     int16_t  target_alt_mm;  // Target height in mm for M1/M2 (200..800; 0 = 500mm default)
     uint8_t  crc8;           // XOR of bytes [0..29]
 };
@@ -148,11 +150,125 @@ struct FlightTelemUdpPacket {
     uint16_t tof_sample_id;         // Monotonic VL53L5CX frame counter
     uint16_t tof_dist_mm[64];       // Filtered 8x8 ToF distances in mm [60..3500]
 
+    uint32_t uptime_ms;             // Monotonic ESP32 uptime in ms (esp_timer_get_time / 1000)
+    uint16_t boot_count;            // Persistent NVS boot counter (detects any reboot)
+    uint8_t  reset_reason;          // esp_reset_reason_t code at boot
+    int8_t   wifi_rssi_dbm;         // STA or connected SoftAP client RSSI in dBm (-127 if N/A)
+    uint16_t link_loss_total;       // Watchdog (>200 ms) trips regardless of arm state
+    uint16_t link_loss_while_armed; // Watchdog (>200 ms) trips while drone was ARMED
+    uint16_t rc_gap_ms;             // Current 20 ms tick RC packet gap / silence age in ms
+    uint16_t max_rc_gap_1s_ms;      // Rolling 1.0 s (50-tick) peak RC gap in ms
+    uint16_t max_rc_gap_ms;         // All-time uptime peak RC gap since first RC packet in ms
+
     uint16_t crc16;                 // CRC16-CCITT over all preceding bytes
 };
-static_assert(sizeof(FlightTelemUdpPacket) == 264, "FlightTelemUdpPacket must be 264 bytes");
+static_assert(sizeof(FlightTelemUdpPacket) == 282, "FlightTelemUdpPacket must be 282 bytes");
 
 #pragma pack(pop)
+
+/**
+ * @brief Cross-core & 32-bit wraparound-safe elapsed age in ticks (ms or us).
+ *
+ * Uses modular signed difference `int32_t(now - ts)`:
+ *   - If `ts` was written on Core 0 right after `now` was sampled on Core 1
+ *     (`diff < 0`, e.g. `last_rx = now + 1`), clamps to `0` instead of
+ *     underflowing to `0xFFFFFFFF`.
+ *   - Correctly spans 32-bit rollover (`0xFFFFFFFF -> 0x00000000`) for any
+ *     elapsed interval up to `INT32_MAX` (~24.8 days in ms / ~35.8 min in us).
+ */
+inline constexpr uint32_t safe_age_u32(uint32_t now, uint32_t ts) {
+    const int32_t diff = static_cast<int32_t>(now - ts);
+    return (diff < 0) ? 0u : static_cast<uint32_t>(diff);
+}
+
+inline constexpr uint16_t safe_age_ms_u16(bool has_sample, uint32_t now_us, uint32_t ts_us) {
+    if (!has_sample) return 65535u;
+    const uint32_t age_ms = safe_age_u32(now_us, ts_us) / 1000u;
+    return (age_ms > 65535u) ? 65535u : static_cast<uint16_t>(age_ms);
+}
+
+inline constexpr bool is_rc_link_alive(bool ever_received,
+                                       uint32_t now_ms,
+                                       uint32_t last_rx_ms,
+                                       uint32_t timeout_ms) {
+    return ever_received && (safe_age_u32(now_ms, last_rx_ms) <= timeout_ms);
+}
+
+struct RcLinkStats {
+    bool     link_ok = false;
+    uint16_t rc_gap_ms = 0;
+    uint16_t max_rc_gap_1s_ms = 0;
+    uint16_t max_rc_gap_ms = 0;
+    uint16_t link_loss_total = 0;
+    uint16_t link_loss_while_armed = 0;
+};
+
+/**
+ * @brief 50 Hz RC Watchdog & Gap Tracker (shared between Core 1 and host tests).
+ *
+ * Counts EVERY watchdog trip (`> timeout_ms` without RC packet) regardless of
+ * arm state (`link_loss_total`), separately tracks trips while armed
+ * (`link_loss_while_armed`), and maintains both all-time `max_rc_gap_ms` and
+ * rolling 1-second (50-tick) `max_rc_gap_1s_ms`.
+ */
+class RcLinkMonitor {
+public:
+    static constexpr std::size_t kWindowTicks = 50;  // 50 * 20 ms = 1.00 s
+
+    RcLinkStats update(bool ever_received,
+                       uint32_t now_ms,
+                       uint32_t last_rx_ms,
+                       uint32_t max_inter_pkt_gap_ms,
+                       uint32_t timeout_ms,
+                       bool was_armed) {
+        RcLinkStats out{};
+        if (!ever_received) {
+            was_link_ok_ = false;
+            return out;
+        }
+
+        const uint32_t age_ms = safe_age_u32(now_ms, last_rx_ms);
+        const bool alive = (age_ms <= timeout_ms);
+        if (was_link_ok_ && (!alive || max_inter_pkt_gap_ms > timeout_ms)) {
+            if (loss_total_ < 65535u) ++loss_total_;
+            if (was_armed && loss_armed_ < 65535u) ++loss_armed_;
+        }
+        was_link_ok_ = alive;
+
+        const uint32_t raw_gap = (age_ms > max_inter_pkt_gap_ms) ? age_ms : max_inter_pkt_gap_ms;
+        const uint16_t gap_u16 = (raw_gap > 65535u) ? 65535u : static_cast<uint16_t>(raw_gap);
+
+        if (gap_u16 > max_all_ms_) {
+            max_all_ms_ = gap_u16;
+        }
+
+        ring_[head_] = gap_u16;
+        head_ = (head_ + 1u) % kWindowTicks;
+        if (filled_ < kWindowTicks) ++filled_;
+
+        uint16_t max_1s = 0;
+        for (std::size_t i = 0; i < filled_; ++i) {
+            if (ring_[i] > max_1s) max_1s = ring_[i];
+        }
+
+        out.link_ok = alive;
+        out.rc_gap_ms = gap_u16;
+        out.max_rc_gap_1s_ms = max_1s;
+        out.max_rc_gap_ms = max_all_ms_;
+        out.link_loss_total = loss_total_;
+        out.link_loss_while_armed = loss_armed_;
+        return out;
+    }
+
+private:
+    uint16_t ring_[kWindowTicks]{};
+    std::size_t head_ = 0;
+    std::size_t filled_ = 0;
+    uint16_t max_all_ms_ = 0;
+    uint16_t loss_total_ = 0;
+    uint16_t loss_armed_ = 0;
+    bool was_link_ok_ = false;
+};
 
 inline uint8_t xor_crc8(const uint8_t* data, std::size_t len) {
     uint8_t c = 0;

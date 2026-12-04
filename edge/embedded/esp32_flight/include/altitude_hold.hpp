@@ -56,8 +56,8 @@ struct AltitudeConfig {
     float gravity_mps2 = 9.81f;
 
     float hover_pwm = 0.0f;                  // Must be set via configure_hover()
-    float min_pwm = 1070.0f;
-    float max_pwm = 1320.0f;
+    float min_pwm = 1090.0f;
+    float max_pwm = 1340.0f;
     float slew_pwm_per_s = 150.0f;
 
     float min_range_m = 0.08f;
@@ -96,11 +96,14 @@ public:
         last_cmd_ = AltitudeCommand{};
     }
 
+    static constexpr float kHoverPwmMin = 1120.0f;
+    static constexpr float kHoverPwmMax = 1850.0f;
+
     bool configure_hover(float measured_hover_pwm,
-                         float motor_idle_pwm = 1070.0f,
+                         float motor_idle_pwm = 1090.0f,
                          float gain_scale = 0.5f) {
         if (!std::isfinite(measured_hover_pwm) ||
-            measured_hover_pwm < 1120.0f || measured_hover_pwm > 1750.0f) {
+            measured_hover_pwm < kHoverPwmMin || measured_hover_pwm > kHoverPwmMax) {
             return false;
         }
         const float gs = std::clamp(gain_scale, 0.2f, 1.0f);
@@ -115,6 +118,12 @@ public:
         cfg_.ki = cfg_.base_ki * gs;
         calibrated_ = true;
         return true;
+    }
+
+    void clear_calibration() {
+        calibrated_ = false;
+        cfg_.hover_pwm = 0.0f;
+        reset();
     }
 
     void set_gain_scale(float gain_scale) {
@@ -156,8 +165,10 @@ public:
             return reject(AltFault::INVALID_SAMPLE);
         }
 
-        const float age = now_s - sample.timestamp_s;
-        if (sample.timestamp_s < 0.0f || age < -1e-4f || age > cfg_.max_age_s + 1e-4f) {
+        const float raw_age = now_s - sample.timestamp_s;
+        // Clamp tiny negative skew (<= 5 ms) from cross-core timestamp capture to 0.0 s
+        const float age = (raw_age < 0.0f && raw_age >= -0.005f) ? 0.0f : raw_age;
+        if (sample.timestamp_s < 0.0f || age < 0.0f || age > cfg_.max_age_s + 1e-4f) {
             return reject(AltFault::STALE_TELEMETRY);
         }
         if (sample.slant_range_m < cfg_.min_range_m || sample.slant_range_m > cfg_.max_range_m) {

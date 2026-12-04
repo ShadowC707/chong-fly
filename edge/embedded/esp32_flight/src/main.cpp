@@ -8,7 +8,7 @@
  *       * Runs 200 ms UDP watchdog, KILL switch, M0-M5 FlightModeManager, AltitudeHold.
  *       * Transmits CRSF RC (0x16 @ 50 Hz) + LINK_STATISTICS (0x14 @ 10 Hz) on Serial1 (420k).
  *       * Runs non-blocking MSP v1 parser + Variant A tiered scheduler on Serial2 (115200).
- *       * Pushes 266-byte FlightTelemUdpPacket into depth-1 FreeRTOS queue for Core 0.
+ *       * Pushes 282-byte FlightTelemUdpPacket into depth-1 FreeRTOS queue for Core 0.
  *   - Core 0, Priority 10 (`TaskNet`, 2 ms poll):
  *       * Non-blocking Wi-Fi UDP receive (0xCF54 / 0xCF50 / 0xCF53) & telemetry transmit (0xCF52)
  *         to both active sender port and `flight_logger.py` port (4211).
@@ -18,13 +18,18 @@
  */
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <Wire.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
 #include <Adafruit_VL53L0X.h>
 #include <SparkFun_VL53L5CX_Library.h>
 #include <vl53l5cx_plugin_xtalk.h>
+#include <atomic>
 #include <cstring>
 
 #include "altitude_hold.hpp"
@@ -59,6 +64,12 @@ static SparkFun_VL53L5CX l5cx;
 static WiFiUDP udp;
 static bool wifi_is_sta = false;
 static String wifi_ip_str = "0.0.0.0";
+static uint8_t  g_boot_reset_reason = 0;
+static uint16_t g_boot_count = 0;
+static uint16_t g_boot_nvs_hover_pwm = 0;
+static std::atomic<uint16_t> g_desired_nvs_hover_pwm{0};
+static std::atomic<bool> g_armed_now{false};  // Core 1 -> Core 0: no NVS flash writes while armed
+static int64_t  g_boot_mono_us = 0;
 
 // ── Cross-Core Synchronization (`portMUX` spinlocks < 2 us, no blocking!) ────
 static portMUX_TYPE g_rc_mux     = portMUX_INITIALIZER_UNLOCKED;
@@ -74,7 +85,9 @@ struct SharedRcState {
     int16_t target_alt_mm = 500;
     uint32_t client_ts_us = 0;
     uint32_t last_rx_ms = 0;
+    uint32_t max_pkt_gap_since_read_ms = 0;
     bool ever_received = false;
+    int8_t wifi_rssi_dbm = -127;
 
     AutoLeaseInput auto_lease{};
 };
@@ -87,8 +100,12 @@ struct SharedSensorState {
     bool tof_i2c_400k_fallback = false;
 
     uint32_t alt_ts_us = 0;
+    int64_t  alt_ts_mono_us = 0;
     uint32_t flow_ts_us = 0;
     uint32_t tof_ts_us = 0;
+    bool has_alt_ts = false;
+    bool has_flow_ts = false;
+    bool has_tof_ts = false;
     uint16_t alt_sample_id = 0;
     uint16_t tof_sample_id = 0;
     int16_t raw_dx = 0;
@@ -159,10 +176,12 @@ struct MspBoardState {
     int16_t pitch_deg_x10 = 0;
     int16_t yaw_deg = 0;
     uint32_t att_rx_us = 0;
+    bool has_att = false;
 
     int16_t acc_raw[3] = {0, 0, 0};
     int16_t gyro_raw[3] = {0, 0, 0};
     uint32_t imu_rx_us = 0;
+    bool has_imu = false;
 
     uint16_t msp_rc[5] = {1500, 1500, 1500, 1000, 1000}; // RPYT + AUX1
     uint16_t motor_out[4] = {1000, 1000, 1000, 1000};
@@ -173,6 +192,7 @@ struct MspBoardState {
     int16_t amps_ca = 0;
     uint16_t mah = 0;
     uint32_t last_any_rx_us = 0;
+    bool has_any_rx = false;
     uint16_t crc_errors = 0;
 };
 
@@ -235,17 +255,20 @@ private:
 
     static void decode(uint8_t cmd, const uint8_t* d, uint8_t len, MspBoardState& st, uint32_t now_us) {
         st.last_any_rx_us = now_us;
+        st.has_any_rx = true;
         if (cmd == kMspAttitudeCmd && len >= 6) {
             st.roll_deg_x10  = static_cast<int16_t>(d[0] | (d[1] << 8));
             st.pitch_deg_x10 = static_cast<int16_t>(d[2] | (d[3] << 8));
             st.yaw_deg       = static_cast<int16_t>(d[4] | (d[5] << 8));
             st.att_rx_us     = now_us;
+            st.has_att       = true;
         } else if (cmd == kMspRawImuCmd && len >= 12) {
             for (int i = 0; i < 3; ++i) {
                 st.acc_raw[i]  = static_cast<int16_t>(d[i * 2] | (d[i * 2 + 1] << 8));
                 st.gyro_raw[i] = static_cast<int16_t>(d[6 + i * 2] | (d[6 + i * 2 + 1] << 8));
             }
             st.imu_rx_us = now_us;
+            st.has_imu   = true;
             // Publish body roll/pitch gyro rates (rad/s) for PMW3901 derotation on Core 0
             // Betaflight MSP_RAW_IMU scales gyroADCf by ~1/16.4 dps/LSB (MPU legacy) or 1 dps/LSB;
             // 1/16.4 deg/s -> * (pi / (180 * 16.4)) rad/s
@@ -463,20 +486,23 @@ static void task_sensors_core0(void* /*arg*/) {
             const uint16_t mm = lox.readRangeResult();
             const uint8_t st  = lox.readRangeStatus();
             lox.startRange();
-            const float dt_alt = std::clamp((now_us - last_alt_us) * 1e-6f, 0.005f, 0.200f);
+            const float dt_alt = std::clamp(safe_age_u32(now_us, last_alt_us) * 1e-6f, 0.005f, 0.200f);
             last_alt_us = now_us;
             hub.update_altimeter(mm, st, dt_alt);
             ++alt_seq;
 
             const AltimeterOutput& a = hub.frame().altimeter;
+            const int64_t alt_mono_us = esp_timer_get_time();
             portENTER_CRITICAL(&g_sensor_mux);
             g_sensors.alt = a;
             if (a.valid) {
                 g_sensors.alt_ts_us = now_us;
+                g_sensors.alt_ts_mono_us = alt_mono_us;
+                g_sensors.has_alt_ts = true;
                 g_sensors.alt_sample_id = alt_seq;
             }
             portEXIT_CRITICAL(&g_sensor_mux);
-        } else if (has_l0x && (now_us - last_alt_us > 150000u)) {
+        } else if (has_l0x && (safe_age_u32(now_us, last_alt_us) > 150000u)) {
             hub.handle_altimeter_dropout(0.02f);
             portENTER_CRITICAL(&g_sensor_mux);
             g_sensors.alt = hub.frame().altimeter;
@@ -484,8 +510,8 @@ static void task_sensors_core0(void* /*arg*/) {
         }
 
         // B. PMW3901 (50 Hz = every 20 ms)
-        if (has_pmw && (now_us - last_flow_us >= 20000u)) {
-            const float dt_flow = std::clamp((now_us - last_flow_us) * 1e-6f, 0.005f, 0.100f);
+        if (has_pmw && (safe_age_u32(now_us, last_flow_us) >= 20000u)) {
+            const float dt_flow = std::clamp(safe_age_u32(now_us, last_flow_us) * 1e-6f, 0.005f, 0.100f);
             last_flow_us = now_us;
             int16_t dx = 0, dy = 0;
             uint8_t sq = 0;
@@ -503,6 +529,7 @@ static void task_sensors_core0(void* /*arg*/) {
             portENTER_CRITICAL(&g_sensor_mux);
             g_sensors.flow = fl;
             g_sensors.flow_ts_us = now_us;
+            g_sensors.has_flow_ts = true;
             g_sensors.raw_dx = dx;
             g_sensors.raw_dy = dy;
             portEXIT_CRITICAL(&g_sensor_mux);
@@ -513,7 +540,7 @@ static void task_sensors_core0(void* /*arg*/) {
             if (l5cx.isDataReady()) {
                 if (l5cx.getRangingData(&l5_results)) {
                     l5cx_err_streak = 0;
-                    const float dt_tof = std::clamp((now_us - last_tof_us) * 1e-6f, 0.020f, 0.500f);
+                    const float dt_tof = std::clamp(safe_age_u32(now_us, last_tof_us) * 1e-6f, 0.020f, 0.500f);
                     last_tof_us = now_us;
                     hub.update_tof_grid(l5_results.distance_mm, l5_results.target_status, dt_tof);
                     ++tof_seq;
@@ -527,13 +554,14 @@ static void task_sensors_core0(void* /*arg*/) {
                     g_sensors.tof_mm = mm_out;
                     g_sensors.tof_valid = tg.valid;
                     g_sensors.tof_ts_us = now_us;
+                    g_sensors.has_tof_ts = true;
                     g_sensors.tof_sample_id = tof_seq;
                     g_sensors.tof_i2c_400k_fallback = i2c_400k_fallback;
                     portEXIT_CRITICAL(&g_sensor_mux);
                 } else {
                     ++l5cx_err_streak;
                 }
-            } else if ((now_us - last_tof_us) > 300000u) {
+            } else if (safe_age_u32(now_us, last_tof_us) > 300000u) {
                 ++l5cx_err_streak;
                 last_tof_us = now_us;
             }
@@ -555,14 +583,51 @@ static void task_net_core0(void* /*arg*/) {
     IPAddress sender_ip;
     uint16_t sender_port = 0;
     bool has_sender = false;
+    uint32_t last_rssi_ms = 0;
+    uint16_t persisted_hover_pwm = g_boot_nvs_hover_pwm;
     uint8_t rx_buf[64];
     FlightTelemUdpPacket tx_pkt{};
 
     TickType_t last_wake = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(2));  // 500 Hz UDP drain/tx
-        const uint32_t now_ms = millis();
-        const uint32_t now_us = micros();
+        const uint32_t poll_ms = millis();
+        if (safe_age_u32(poll_ms, last_rssi_ms) >= 250u) {
+            last_rssi_ms = poll_ms;
+            int8_t rssi_dbm = -127;
+            if (wifi_is_sta) {
+                if (WiFi.status() == WL_CONNECTED) {
+                    rssi_dbm = static_cast<int8_t>(std::clamp<int>(WiFi.RSSI(), -127, 0));
+                }
+            } else {
+                wifi_sta_list_t sta_list{};
+                if (esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK && sta_list.num > 0) {
+                    rssi_dbm = sta_list.sta[0].rssi;
+                }
+            }
+            portENTER_CRITICAL(&g_rc_mux);
+            g_rc.wifi_rssi_dbm = rssi_dbm;
+            portEXIT_CRITICAL(&g_rc_mux);
+
+            // Persist hover_cal_pwm changes to NVS on Core 0. A flash write/erase can stall the other
+            // core's flash-executed code (milliseconds, a sector erase possibly tens of ms; not
+            // measured here), so the write is deferred until DISARMED: the new value is live in RAM
+            // at once, and reaches NVS within ~250 ms of disarm/KILL. (Power cut while still armed
+            // -> the old NVS value stays.)
+            const uint16_t target_hcal = g_desired_nvs_hover_pwm.load(std::memory_order_relaxed);
+            if (target_hcal != persisted_hover_pwm && !g_armed_now.load(std::memory_order_relaxed)) {
+                Preferences prefs;
+                if (prefs.begin("cf_diag", false)) {
+                    if (target_hcal >= 1120u && target_hcal <= 1850u) {
+                        prefs.putUShort("hover_pwm", target_hcal);
+                    } else {
+                        prefs.remove("hover_pwm");
+                    }
+                    prefs.end();
+                    persisted_hover_pwm = target_hcal;
+                }
+            }
+        }
 
         int pkt_sz = 0;
         while ((pkt_sz = udp.parsePacket()) > 0) {
@@ -580,15 +645,20 @@ static void task_net_core0(void* /*arg*/) {
                     sender_ip = udp.remoteIP();
                     sender_port = udp.remotePort();
                     has_sender = (sender_port != 0);
+                    const uint32_t rx_ms = millis();
 
                     portENTER_CRITICAL(&g_rc_mux);
+                    if (g_rc.ever_received) {
+                        const uint32_t gap = safe_age_u32(rx_ms, g_rc.last_rx_ms);
+                        if (gap > g_rc.max_pkt_gap_since_read_ms) g_rc.max_pkt_gap_since_read_ms = gap;
+                    }
                     for (int i = 0; i < 8; ++i) g_rc.ch[i] = p.ch[i];
                     g_rc.req_mode = static_cast<FlightMode>(p.req_mode);
                     g_rc.flags = p.flags;
                     g_rc.hover_cal_pwm = p.hover_cal_pwm;
                     g_rc.target_alt_mm = p.target_alt_mm;
                     g_rc.client_ts_us = p.client_ts_us;
-                    g_rc.last_rx_ms = now_ms;
+                    g_rc.last_rx_ms = rx_ms;
                     g_rc.ever_received = true;
                     portEXIT_CRITICAL(&g_rc_mux);
                 }
@@ -599,12 +669,17 @@ static void task_net_core0(void* /*arg*/) {
                     sender_ip = udp.remoteIP();
                     sender_port = udp.remotePort();
                     has_sender = (sender_port != 0);
+                    const uint32_t rx_ms = millis();
 
                     portENTER_CRITICAL(&g_rc_mux);
+                    if (g_rc.ever_received) {
+                        const uint32_t gap = safe_age_u32(rx_ms, g_rc.last_rx_ms);
+                        if (gap > g_rc.max_pkt_gap_since_read_ms) g_rc.max_pkt_gap_since_read_ms = gap;
+                    }
                     for (int i = 0; i < 8; ++i) g_rc.ch[i] = p.ch[i];
                     g_rc.req_mode = FlightMode::M3_NORMAL;
                     g_rc.flags = p.flags & kRcFlagKill;
-                    g_rc.last_rx_ms = now_ms;
+                    g_rc.last_rx_ms = rx_ms;
                     g_rc.ever_received = true;
                     portEXIT_CRITICAL(&g_rc_mux);
                 }
@@ -612,9 +687,10 @@ static void task_net_core0(void* /*arg*/) {
                 AutoSetpointUdpPacket p{};
                 std::memcpy(&p, rx_buf, sizeof(p));
                 if (p.magic == kAutoSetptMagic && p.crc8 == xor_crc8(rx_buf, sizeof(p) - 1)) {
+                    const uint32_t rx_us = micros();
                     portENTER_CRITICAL(&g_rc_mux);
                     g_rc.auto_lease.sensor_seq_echo = p.sensor_seq_echo;
-                    g_rc.auto_lease.received_us = now_us;
+                    g_rc.auto_lease.received_us = rx_us;
                     g_rc.auto_lease.ttl_ms = p.ttl_ms;
                     for (int i = 0; i < 4; ++i) g_rc.auto_lease.trpy_pwm[i] = p.trpy_pwm[i];
                     g_rc.auto_lease.valid = (p.flags & 0x01u) != 0;
@@ -644,6 +720,7 @@ static void task_control_core1(void* /*arg*/) {
     static NonBlockingMspParser msp;
     static MspBoardState board{};
     static FlightTelemUdpPacket telem_pkt{};
+    static RcLinkMonitor link_mon{};
 
     uint32_t last_crsf_tx_us = micros();
     uint32_t last_step_us    = last_crsf_tx_us;
@@ -653,6 +730,11 @@ static void task_control_core1(void* /*arg*/) {
     uint8_t  crsf_stats_div  = 0;
     uint8_t  disarm_burst    = 0;
     bool     prev_link_alive = false;
+    bool     prev_step_armed = false;
+
+    if (g_boot_nvs_hover_pwm >= 1120u && g_boot_nvs_hover_pwm <= 1850u) {
+        mode_mgr.load_nvs_hover_pwm(g_boot_nvs_hover_pwm);
+    }
 
     TickType_t last_wake = xTaskGetTickCount();
     for (;;) {
@@ -665,19 +747,16 @@ static void task_control_core1(void* /*arg*/) {
         }
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10));  // Total loop = exact 20 ms (50 Hz)
-        const uint32_t now_us = micros();
-        const uint32_t now_ms = millis();
-        const float dt_s = (now_us - last_step_us) * 1e-6f;
-        last_step_us = now_us;
 
         // Drain Serial1 RX (incoming CRSF telemetry from AIO) & Serial2 RX (MSP replies)
         while (Serial1.available() > 0) Serial1.read();
-        msp.poll(board, now_us);
+        msp.poll(board, micros());
 
-        // 1. Snapshot RC & Sensor states (< 2 us spinlock)
+        // 1. Snapshot RC & Sensor states (< 2 us spinlock) BEFORE reading `now_ms` / `now_us`
         SharedRcState rc_snap{};
         portENTER_CRITICAL(&g_rc_mux);
         rc_snap = g_rc;
+        g_rc.max_pkt_gap_since_read_ms = 0;
         portEXIT_CRITICAL(&g_rc_mux);
 
         SharedSensorState sen_snap{};
@@ -685,8 +764,23 @@ static void task_control_core1(void* /*arg*/) {
         sen_snap = g_sensors;
         portEXIT_CRITICAL(&g_sensor_mux);
 
-        // 2. Evaluate 200 ms UDP watchdog & step M0-M5 FlightModeManager
-        const bool link_ok = rc_snap.ever_received && ((now_ms - rc_snap.last_rx_ms) <= CFG.udp_timeout_ms);
+        // Sample clocks AFTER cross-core snapshots + pair with signed `safe_age_u32`
+        const uint32_t now_us = micros();
+        const uint32_t now_ms = millis();
+        const int64_t  now_mono_us = esp_timer_get_time();
+        const float dt_s = safe_age_u32(now_us, last_step_us) * 1e-6f;
+        last_step_us = now_us;
+
+        // 2. Evaluate 200 ms UDP watchdog (counts both disarmed & armed trips + max gaps!)
+        const RcLinkStats rc_stats = link_mon.update(
+            rc_snap.ever_received,
+            now_ms,
+            rc_snap.last_rx_ms,
+            rc_snap.max_pkt_gap_since_read_ms,
+            CFG.udp_timeout_ms,
+            prev_step_armed);
+        const bool link_ok = rc_stats.link_ok;
+
         PilotInput pin{};
         for (int i = 0; i < 8; ++i) pin.raw_ch[i] = rc_snap.ch[i];
         pin.req_mode = rc_snap.req_mode;
@@ -698,20 +792,26 @@ static void task_control_core1(void* /*arg*/) {
         AttitudeFeedback att_fb{};
         att_fb.roll_deg = board.roll_deg_x10 * 0.1f;
         att_fb.pitch_deg = board.pitch_deg_x10 * 0.1f;
-        att_fb.fresh = (board.att_rx_us > 0) && ((now_us - board.att_rx_us) < 200000u);
+        att_fb.fresh = board.has_att && (safe_age_u32(now_us, board.att_rx_us) < 200000u);
 
         constexpr float kDegToRad = 3.14159265359f / 180.0f;
+        const int64_t rel_now_us = std::max<int64_t>(0, now_mono_us - g_boot_mono_us);
+        const int64_t rel_alt_us = std::clamp<int64_t>(
+            sen_snap.alt_ts_mono_us - g_boot_mono_us, 0, rel_now_us);
         AltitudeSample alt_samp{};
         alt_samp.slant_range_m = sen_snap.alt.slant_range_m;
         alt_samp.roll_rad = att_fb.roll_deg * kDegToRad;
         alt_samp.pitch_rad = att_fb.pitch_deg * kDegToRad;
-        alt_samp.timestamp_s = sen_snap.alt_ts_us * 1e-6f;
-        alt_samp.valid = sen_snap.alt.valid && (sen_snap.alt_ts_us > 0) && att_fb.fresh;
+        alt_samp.timestamp_s = static_cast<float>(static_cast<double>(rel_alt_us) * 1e-6);
+        alt_samp.valid = sen_snap.alt.valid && sen_snap.has_alt_ts && att_fb.fresh;
 
-        const float now_s = now_us * 1e-6f;
+        const float now_s = static_cast<float>(static_cast<double>(rel_now_us) * 1e-6);
         const ModeStepOutput step_out = mode_mgr.step(
             pin, rc_snap.auto_lease, att_fb, alt_samp, sen_snap.flow,
-            sen_snap.alt.velocity_z_mps, now_s, dt_s, telem_seq);
+            sen_snap.alt.velocity_z_mps, now_s, dt_s, telem_seq, now_us);
+        prev_step_armed = step_out.armed;
+        g_armed_now.store(step_out.armed, std::memory_order_relaxed);
+        g_desired_nvs_hover_pwm.store(step_out.nvs_hover_pwm, std::memory_order_relaxed);
 
         // 3. Transmit CRSF RC frame on Serial1 (or 5-frame DISARM burst then silence on link loss / KILL)
         const bool active_tx = link_ok && !step_out.kill_latched;
@@ -720,7 +820,8 @@ static void task_control_core1(void* /*arg*/) {
         }
         prev_link_alive = active_tx;
 
-        uint16_t crsf_period_us = static_cast<uint16_t>(std::min<uint32_t>(65535u, now_us - last_crsf_tx_us));
+        uint16_t crsf_period_us = static_cast<uint16_t>(
+            std::min<uint32_t>(65535u, safe_age_u32(now_us, last_crsf_tx_us)));
         if (active_tx) {
             send_crsf_channels(step_out.crsf_ch);
             last_crsf_tx_us = now_us;
@@ -745,11 +846,6 @@ static void task_control_core1(void* /*arg*/) {
         }
 
         // 5. Pack 50 Hz FlightTelemUdpPacket & hand off non-blockingly to TaskNet
-        auto age_ms_u16 = [now_us](uint32_t ts_us) -> uint16_t {
-            if (ts_us == 0 || now_us < ts_us) return 65535u;
-            return static_cast<uint16_t>(std::min<uint32_t>(65535u, (now_us - ts_us) / 1000u));
-        };
-
         ++telem_seq;
         telem_pkt.magic = kFlightTelemMagic;
         telem_pkt.seq = telem_seq;
@@ -762,7 +858,7 @@ static void task_control_core1(void* /*arg*/) {
         telem_pkt.prev_mode = static_cast<uint8_t>(step_out.prev_mode);
         telem_pkt.mode_reason = static_cast<uint8_t>(step_out.reason);
 
-        const bool msp_fresh = (board.last_any_rx_us > 0) && ((now_us - board.last_any_rx_us) < 500000u);
+        const bool msp_fresh = board.has_any_rx && (safe_age_u32(now_us, board.last_any_rx_us) < 500000u);
         uint16_t sflags = 0;
         if (step_out.armed)                         sflags |= kStatusArmed;
         if (step_out.kill_latched)                  sflags |= kStatusKillLatched;
@@ -776,6 +872,7 @@ static void task_control_core1(void* /*arg*/) {
         if (step_out.alt_fail_manual_latch)         sflags |= kStatusAltFailManualLatch;
         if (sen_snap.tof_i2c_400k_fallback)         sflags |= kStatusTofI2c400kFallback;
         if (rc_snap.flags & kRcFlagAltGain1x)       sflags |= kStatusAltGain1x;
+        if (step_out.hover_from_nvs)                sflags |= kStatusHoverFromNvs;
         telem_pkt.status_flags = sflags;
 
         telem_pkt.hover_cal_pwm = static_cast<uint16_t>(std::lround(mode_mgr.altitude_hold().hover_pwm()));
@@ -783,11 +880,11 @@ static void task_control_core1(void* /*arg*/) {
         telem_pkt.hover_est_samples = step_out.hover_est_samples;
         telem_pkt.target_height_mm = step_out.target_height_mm;
 
-        telem_pkt.msp_att_age_ms = age_ms_u16(board.att_rx_us);
-        telem_pkt.msp_imu_age_ms = age_ms_u16(board.imu_rx_us);
-        telem_pkt.alt_age_ms     = age_ms_u16(sen_snap.alt_ts_us);
-        telem_pkt.flow_age_ms    = age_ms_u16(sen_snap.flow_ts_us);
-        telem_pkt.tof_age_ms     = age_ms_u16(sen_snap.tof_ts_us);
+        telem_pkt.msp_att_age_ms = safe_age_ms_u16(board.has_att, now_us, board.att_rx_us);
+        telem_pkt.msp_imu_age_ms = safe_age_ms_u16(board.has_imu, now_us, board.imu_rx_us);
+        telem_pkt.alt_age_ms     = safe_age_ms_u16(sen_snap.has_alt_ts, now_us, sen_snap.alt_ts_us);
+        telem_pkt.flow_age_ms    = safe_age_ms_u16(sen_snap.has_flow_ts, now_us, sen_snap.flow_ts_us);
+        telem_pkt.tof_age_ms     = safe_age_ms_u16(sen_snap.has_tof_ts, now_us, sen_snap.tof_ts_us);
 
         telem_pkt.roll_deg_x10  = board.roll_deg_x10;
         telem_pkt.pitch_deg_x10 = board.pitch_deg_x10;
@@ -822,28 +919,60 @@ static void task_control_core1(void* /*arg*/) {
 
         telem_pkt.tof_sample_id = sen_snap.tof_sample_id;
         std::memcpy(telem_pkt.tof_dist_mm, sen_snap.tof_mm.data(), sizeof(telem_pkt.tof_dist_mm));
+
+        telem_pkt.uptime_ms             = static_cast<uint32_t>(
+            std::min<int64_t>(0xFFFFFFFFLL, std::max<int64_t>(0, now_mono_us) / 1000LL));
+        telem_pkt.boot_count            = g_boot_count;
+        telem_pkt.reset_reason          = g_boot_reset_reason;
+        telem_pkt.wifi_rssi_dbm         = rc_snap.wifi_rssi_dbm;
+        telem_pkt.link_loss_total       = rc_stats.link_loss_total;
+        telem_pkt.link_loss_while_armed = rc_stats.link_loss_while_armed;
+        telem_pkt.rc_gap_ms             = rc_stats.rc_gap_ms;
+        telem_pkt.max_rc_gap_1s_ms      = rc_stats.max_rc_gap_1s_ms;
+        telem_pkt.max_rc_gap_ms         = rc_stats.max_rc_gap_ms;
+
         telem_pkt.crc16 = crc16_ccitt(reinterpret_cast<const uint8_t*>(&telem_pkt),
                                       sizeof(telem_pkt) - sizeof(uint16_t));
 
         xQueueOverwrite(g_telem_queue, &telem_pkt);
 
         // 6. Strictly non-blocking 2 Hz USB CDC status summary
-        if ((now_ms - last_usb_log_ms >= 500u) && Serial && (Serial.availableForWrite() >= 140)) {
+        if ((safe_age_u32(now_ms, last_usb_log_ms) >= 500u) && Serial && (Serial.availableForWrite() >= 176)) {
             last_usb_log_ms = now_ms;
-            Serial.printf("[M%u|%s] T=%u A=%u E=%u R=%u | V=%.2f alt=%dmm hEst=%u(%u) crcErr=%u\n",
+            Serial.printf("[M%u|%s] T=%u A=%u E=%u R=%u | V=%.2f alt=%dmm rssi=%d gap=%u/%ums loss=%u(%u) crcErr=%u\n",
                           static_cast<unsigned>(step_out.active_mode),
                           step_out.armed ? "ARM" : (step_out.kill_latched ? "KILL" : "DIS"),
                           step_out.crsf_ch[2], step_out.crsf_ch[0], step_out.crsf_ch[1], step_out.crsf_ch[3],
                           board.vbat_cv * 0.01f,
                           static_cast<int>(step_out.computed_height_mm),
-                          static_cast<unsigned>(step_out.hover_est_pwm),
-                          static_cast<unsigned>(step_out.hover_est_samples),
+                          static_cast<int>(rc_snap.wifi_rssi_dbm),
+                          static_cast<unsigned>(rc_stats.max_rc_gap_1s_ms),
+                          static_cast<unsigned>(rc_stats.max_rc_gap_ms),
+                          static_cast<unsigned>(rc_stats.link_loss_total),
+                          static_cast<unsigned>(rc_stats.link_loss_while_armed),
                           static_cast<unsigned>(board.crc_errors));
         }
     }
 }
 
 void setup() {
+    g_boot_reset_reason = static_cast<uint8_t>(esp_reset_reason());
+    g_boot_mono_us = esp_timer_get_time();
+    {
+        Preferences prefs;
+        if (prefs.begin("cf_diag", false)) {
+            const uint32_t next_boots = prefs.getUInt("boots", 0u) + 1u;
+            prefs.putUInt("boots", next_boots);
+            const uint16_t saved_hover = prefs.getUShort("hover_pwm", 0u);
+            prefs.end();
+            g_boot_count = static_cast<uint16_t>(std::min<uint32_t>(65535u, next_boots));
+            if (saved_hover >= 1120u && saved_hover <= 1850u) {
+                g_boot_nvs_hover_pwm = saved_hover;
+            }
+        }
+        g_desired_nvs_hover_pwm.store(g_boot_nvs_hover_pwm, std::memory_order_relaxed);
+    }
+
     Serial.begin(CFG.usb_serial_baud);
     Serial.setTxTimeoutMs(0);
 
@@ -860,7 +989,7 @@ void setup() {
     WiFi.setSleep(false);
     WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
     const uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - t0 < CFG.sta_connect_timeout_ms)) {
+    while (WiFi.status() != WL_CONNECTED && (safe_age_u32(millis(), t0) < CFG.sta_connect_timeout_ms)) {
         delay(200);
     }
     if (WiFi.status() == WL_CONNECTED) {
@@ -875,10 +1004,13 @@ void setup() {
     }
     udp.begin(CFG.udp_rc_port);
 
-    if (Serial && Serial.availableForWrite() >= 96) {
-        Serial.printf("\n=== esp32_flight [%s %s:%u] MSP=%lu ===\n",
+    if (Serial && Serial.availableForWrite() >= 128) {
+        Serial.printf("\n=== esp32_flight [%s %s:%u] MSP=%lu boot=%u rst=%u hCal=%u ===\n",
                       wifi_is_sta ? "STA" : "AP", wifi_ip_str.c_str(),
-                      CFG.udp_rc_port, static_cast<unsigned long>(CFG.msp_baud));
+                      CFG.udp_rc_port, static_cast<unsigned long>(CFG.msp_baud),
+                      static_cast<unsigned>(g_boot_count),
+                      static_cast<unsigned>(g_boot_reset_reason),
+                      static_cast<unsigned>(g_boot_nvs_hover_pwm));
     }
 
     // Core 0: Sensor Hub (prio 5) & UDP Network Pump (prio 10)

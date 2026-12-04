@@ -46,10 +46,11 @@ struct FlightHardwareConfig {
     uint8_t disarm_burst_frames = 5;  // 5 frames (100 ms) of DISARM before CRSF silence
 
     // Matched Betaflight configuration constants
-    float bf_motor_idle_pwm = 1070.0f;  // Matches Betaflight `motor_idle = 700` (7.0%)
+    float bf_motor_idle_pwm = 1090.0f;  // Matches Betaflight `motor_idle = 900` (9.0%)
     float bf_angle_limit_deg = 25.0f;   // Matches Betaflight `angle_limit = 25` (profile 2)
     float bf_max_yaw_rate_dps = 170.0f; // Matches Betaflight `yaw_rc_rate=17, yaw_srate=17` (rateprofile 0)
     uint16_t bf_aux2_angle_pwm = 1900;  // Pure BOXANGLE (900..2100), outside BOXHORIZON (1300..1700)!
+    float m3_throttle_slew_us_per_s = 1200.0f; // Manual M3 throttle slew limit (0.83 s full scale)
 
     // VL53L0X (I2C0)
     int l0x_sda_pin = 9;
