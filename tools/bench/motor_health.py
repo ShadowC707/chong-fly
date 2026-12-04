@@ -61,7 +61,7 @@ MOTOR_COLORS: dict[int, str] = {
 
 MIN_VALID_MECH_RPM = 1500.0
 STARTUP_VALID_MECH_RPM = 450.0
-SETTLE_TIME_S = 0.25
+SETTLE_TIME_S = 0.45
 
 
 # ── Pure Analysis & Detection Functions (Unit-Tested on Synthetic Data) ──────
@@ -293,11 +293,13 @@ def analyze_startup_attempt(
     """
     Evaluates a single 1000 -> idle_us startup attempt:
       - `first_valid_ms`: ms from `t_s[0]` to first sample with `mech_rpm >= valid_rpm_threshold`
+      - `startup_ms`: ms from `t_s[0]` until `mech_rpm` STAYS >= `valid_rpm_threshold` through the
+        last sample of the window (see `stable_startup_ms`); None if it never got there.
       - `failed`: True if it never reached valid spin, OR tore/stuttered (>30% drop) after starting,
         OR ended below `valid_rpm_threshold`.
     """
     if not t_s:
-        return {"first_valid_ms": None, "failed": True, "reason": "no_samples"}
+        return {"first_valid_ms": None, "startup_ms": None, "failed": True, "reason": "no_samples"}
 
     t0 = t_s[0]
     first_valid_ms: float | None = None
@@ -307,14 +309,70 @@ def analyze_startup_attempt(
             break
 
     if first_valid_ms is None:
-        return {"first_valid_ms": None, "failed": True, "reason": "never_spun"}
+        return {"first_valid_ms": None, "startup_ms": None, "failed": True, "reason": "never_spun"}
 
     tail_rpms = mech_rpm[max(0, len(mech_rpm) * 2 // 3) :]
     tail_avg = sum(tail_rpms) / len(tail_rpms) if tail_rpms else 0.0
-    dips = detect_dropouts(t_s, erpm, mech_rpm, cmd_us=cmd_us, threshold_us=None, settle_s=0.30)
+    dips = detect_dropouts(t_s, erpm, mech_rpm, cmd_us=cmd_us, threshold_us=None, settle_s=0.45)
     failed = (tail_avg < valid_rpm_threshold) or (dips > 0)
     reason = "ok" if not failed else ("stutter_on_idle" if dips > 0 else "stalled_after_start")
-    return {"first_valid_ms": first_valid_ms, "failed": failed, "reason": reason, "dropouts": dips}
+    return {
+        "first_valid_ms": first_valid_ms,
+        "startup_ms": stable_startup_ms(t_s, mech_rpm, valid_rpm_threshold),
+        "failed": failed,
+        "reason": reason,
+        "dropouts": dips,
+    }
+
+
+def stable_startup_ms(
+    t_s: list[float],
+    mech_rpm: list[float],
+    valid_rpm_threshold: float = STARTUP_VALID_MECH_RPM,
+) -> float | None:
+    """
+    Time to STABLE eRPM: ms from `t_s[0]` to the first sample of the final uninterrupted run of
+    samples with `mech_rpm >= valid_rpm_threshold` that lasts to the end of the window.
+    Any dip below the threshold restarts the clock, so a start that spins up early but stutters
+    or stalls still reports a late `startup_ms` (unlike `first_valid_ms`).
+    Returns None if the window is empty or the last sample is below the threshold (never stable).
+    Note: dips that stay ABOVE the threshold (e.g. 2500 -> 900 RPM) do not move this value; within
+    the first `SETTLE_TIME_S` they are also ignored by `detect_dropouts`.
+    """
+    n = min(len(t_s), len(mech_rpm))
+    if n == 0 or mech_rpm[n - 1] < valid_rpm_threshold:
+        return None
+    i = n - 1
+    while i > 0 and mech_rpm[i - 1] >= valid_rpm_threshold:
+        i -= 1
+    return round((t_s[i] - t_s[0]) * 1000.0, 2)
+
+
+def summarize_startup_runs(startup_runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Per-motor T1 aggregate for the `startup_ms` column. Reports the WORST (max) stable-lock time
+    over the attempts - the mean would hide a single slow start (e.g. 730 ms among ~190 ms ones).
+    `startup_unstable_attempts` counts attempts that never held valid spin to the end of the window
+    (their `startup_ms` is None); they are NOT averaged away - the console marks them.
+    """
+    vals = [r.get("startup_ms") for r in startup_runs]
+    stable = [float(v) for v in vals if v is not None]
+    return {
+        "startup_ms": round(max(stable), 1) if stable else None,
+        "startup_unstable_attempts": len(vals) - len(stable),
+        "startup_attempts_n": len(vals),
+    }
+
+
+def format_startup_cell(md: dict[str, Any]) -> str:
+    """Console cell for `startup_ms`: 'n/a' (T1 not run / old summary), 'never', '730', or '730!' (some attempts unstable)."""
+    n = int(md.get("startup_attempts_n") or 0)
+    if n == 0:
+        return "n/a"
+    ms = md.get("startup_ms")
+    if ms is None:
+        return "never"
+    return f"{ms:.0f}" + ("!" if md.get("startup_unstable_attempts") else "")
 
 
 def compute_linear_slope(xs: list[float], ys: list[float]) -> float | None:
@@ -835,13 +893,14 @@ def print_console_report(summary: dict[str, Any]) -> None:
     )
     print("=" * 108)
     hdr = (
-        f"{'Motor':<8} {'Start fail':>10} {'Start ms':>9} {'Lock↑':>6} {'Drop↓':>7} {'Hyst':>6} "
+        f"{'Motor':<8} {'Start fail':>10} {'1stRPM ms':>9} {'startup_ms':>10} {'Lock↑':>6} {'Drop↓':>7} {'Hyst':>6} "
         f"{'Slope RPM/µs':>13} {'RPM/A@1200':>11} {'Coast ms':>10} {'Dev vs med':>11}"
     )
     print(hdr)
     print("-" * len(hdr))
     for m_key, md in summary["per_motor"].items():
         st_ms = f"{md['startup_mean_ms']:.0f}" if md["startup_mean_ms"] is not None else "n/a"
+        su_ms = format_startup_cell(md)
         l_up = str(md["lock_up_us"]) if md["lock_up_us"] is not None else "FAIL"
         d_dn = str(md["dropout_down_us"]) if md["dropout_down_us"] is not None else "<1040"
         hyst = f"{md['hysteresis_us']:+d}" if md["hysteresis_us"] is not None else "n/a"
@@ -850,8 +909,23 @@ def print_console_report(summary: dict[str, Any]) -> None:
         cst = f"{md['coastdown_ms']:.1f}" if summary["coastdown_valid"] else f"{md['coastdown_ms']:.1f}*"
         dev = f"{md['dev_vs_others_median_pct']:+.1f}%" if md["dev_vs_others_median_pct"] is not None else "n/a"
         print(
-            f"{md['label']:<8} {md['failed_starts']:>7d}/5 {st_ms:>9} {l_up:>6} {d_dn:>7} {hyst:>6} "
+            f"{md['label']:<8} {md['failed_starts']:>7d}/5 {st_ms:>9} {su_ms:>10} {l_up:>6} {d_dn:>7} {hyst:>6} "
             f"{slp:>13} {rpma:>11} {cst:>10} {dev:>11}"
+        )
+    print(
+        "  startup_ms = НАЙГІРША зі спроб T1: час до стабільного eRPM (≥450 mech-RPM до кінця вікна); "
+        "1stRPM ms = середній час до першого семпла ≥450."
+    )
+    unstable = [
+        f"{md['label']}: {md['startup_unstable_attempts']}/{md.get('startup_attempts_n')}"
+        for md in summary["per_motor"].values()
+        if md.get("startup_unstable_attempts")
+    ]
+    if unstable:
+        print(
+            "  ! startup_ms: спроби, що не втримали ≥450 mech-RPM до кінця вікна — "
+            + ", ".join(unstable)
+            + " ('never' = жодна не стабілізувалась)."
         )
     if not summary["coastdown_valid"]:
         print(f"  * Вибіг: {summary['coastdown_note']} (у всіх моторів < 50 мс).")
@@ -1108,6 +1182,7 @@ def main() -> None:
                     "startup_attempts": startup_runs,
                     "failed_starts": failed_starts,
                     "startup_mean_ms": round(statistics.mean(valid_start_ms), 1) if valid_start_ms else None,
+                    **summarize_startup_runs(startup_runs),  # startup_ms = worst attempt, time to STABLE eRPM
                     **hyst,
                     "rpm_per_us_slope": slope,
                     "rpm_per_amp_1200": rpm_per_amp,
