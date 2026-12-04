@@ -34,8 +34,29 @@ from pathlib import Path
 
 FLIGHT_RC_MAGIC = 0xCF54
 FLIGHT_TELEM_MAGIC = 0xCF52
-FLIGHT_TELEM_STRUCT = struct.Struct("<HIIIHHBBBH3Hh5H3h6h4H5H4H4I4HHhHHhhH4hBH64HH")
-assert FLIGHT_TELEM_STRUCT.size == 264
+FLIGHT_TELEM_LEGACY_STRUCT = struct.Struct("<HIIIHHBBBH3Hh5H3h6h4H5H4H4I4HHhHHhhH4hBH64HH")
+assert FLIGHT_TELEM_LEGACY_STRUCT.size == 264
+FLIGHT_TELEM_STRUCT = struct.Struct("<HIIIHHBBBH3Hh5H3h6h4H5H4H4I4HHhHHhhH4hBH64HIHBb5HH")
+assert FLIGHT_TELEM_STRUCT.size == 282
+
+RESET_REASON_NAMES = {
+    0: "UNKNOWN",
+    1: "POWERON",
+    2: "EXT",
+    3: "SW",
+    4: "PANIC",
+    5: "INT_WDT",
+    6: "TASK_WDT",
+    7: "WDT",
+    8: "DEEPSLEEP",
+    9: "BROWNOUT",
+    10: "SDIO",
+    11: "USB",
+    12: "JTAG",
+    13: "EFUSE",
+    14: "PWR_GLITCH",
+    15: "CPU_LOCKUP",
+}
 
 MODE_NAMES = {
     0: "M0_SENSORS",
@@ -83,9 +104,14 @@ def pack_m0_ping(seq: int, client_ts_us: int) -> bytes:
 
 
 def decode_telem(data: bytes, rx_mono_us: int) -> dict | None:
-    if len(data) != FLIGHT_TELEM_STRUCT.size:
+    if len(data) == FLIGHT_TELEM_STRUCT.size:
+        f = FLIGHT_TELEM_STRUCT.unpack(data)
+        has_diag = True
+    elif len(data) == FLIGHT_TELEM_LEGACY_STRUCT.size:
+        f = FLIGHT_TELEM_LEGACY_STRUCT.unpack(data)
+        has_diag = False
+    else:
         return None
-    f = FLIGHT_TELEM_STRUCT.unpack(data)
     if f[0] != FLIGHT_TELEM_MAGIC:
         return None
     if crc16_ccitt(data[:-2]) != f[-1]:
@@ -101,10 +127,31 @@ def decode_telem(data: bytes, rx_mono_us: int) -> dict | None:
     tof_mm = list(f[62:126])
     center_mm = [tof_mm[r * 8 + c] for r in range(2, 6) for c in range(2, 6)]
 
+    uptime_ms = int(f[126]) if has_diag else int(f[2] // 1000)
+    boot_count = int(f[127]) if has_diag else 0
+    reset_code = int(f[128]) if has_diag else 0
+    wifi_rssi_dbm = int(f[129]) if has_diag else -127
+    link_loss_total = int(f[130]) if has_diag else 0
+    link_loss_while_armed = int(f[131]) if has_diag else 0
+    rc_gap_ms = int(f[132]) if has_diag else 0
+    max_rc_gap_1s_ms = int(f[133]) if has_diag else 0
+    max_rc_gap_ms = int(f[134]) if has_diag else 0
+
     row = {
         "host_ts_s": round(rx_mono_us * 1e-6, 6),
         "seq": f[1],
         "esp_ts_us": f[2],
+        "uptime_ms": uptime_ms,
+        "uptime_s": round(uptime_ms * 0.001, 3),
+        "boot_count": boot_count,
+        "reset_reason_code": reset_code,
+        "reset_reason": RESET_REASON_NAMES.get(reset_code, f"CODE_{reset_code}"),
+        "wifi_rssi_dbm": wifi_rssi_dbm,
+        "link_loss_total": link_loss_total,
+        "link_loss_while_armed": link_loss_while_armed,
+        "rc_gap_ms": rc_gap_ms,
+        "max_rc_gap_1s_ms": max_rc_gap_1s_ms,
+        "max_rc_gap_ms": max_rc_gap_ms,
         "rtt_ms": rtt_ms,
         "crsf_period_us": f[4],
         "msp_crc_errors": f[5],
@@ -115,6 +162,7 @@ def decode_telem(data: bytes, rx_mono_us: int) -> dict | None:
         "status_flags": f[9],
         "armed": int(bool(f[9] & 0x01)),
         "hover_cal_pwm": f[10],
+        "hover_cal_src": ("NVS" if (f[9] & (1 << 12)) else "sender") if (f[9] & (1 << 7)) else "none",
         "hover_est_pwm": f[11],
         "hover_est_samples": f[12],
         "target_height_mm": f[13],
@@ -208,17 +256,48 @@ def compute_timing_summary(rows: list[dict]) -> dict:
                 flow_updates += 1
 
     rtts = [r["rtt_ms"] for r in rows if r["rtt_ms"] >= 0.0]
+    rssis = [r["wifi_rssi_dbm"] for r in rows if r.get("wifi_rssi_dbm", -127) > -127]
+    rc_gaps = [float(r.get("rc_gap_ms", 0)) for r in rows]
     crsf_us = [r["crsf_period_us"] for r in rows if 5000 <= r["crsf_period_us"] <= 60000]
     att_ages = [r["msp_att_age_ms"] for r in rows if r["msp_att_age_ms"] < 60000]
     imu_ages = [r["msp_imu_age_ms"] for r in rows if r["msp_imu_age_ms"] < 60000]
     alt_ages = [r["alt_age_ms"] for r in rows if r["alt_age_ms"] < 60000]
     tof_ages = [r["tof_age_ms"] for r in rows if r["tof_age_ms"] < 60000]
+    uptime_monotonic = all(
+        cur.get("uptime_ms", 0) >= prev.get("uptime_ms", 0)
+        for prev, cur in zip(rows, rows[1:])
+    )
+    boot_start = int(rows[0].get("boot_count", 0))
+    boot_end = int(rows[-1].get("boot_count", 0))
+    reboot_detected = (not uptime_monotonic) or (boot_end != boot_start)
+    loss_tot_start = int(rows[0].get("link_loss_total", 0))
+    loss_tot_end = int(rows[-1].get("link_loss_total", 0))
+    loss_arm_start = int(rows[0].get("link_loss_while_armed", 0))
+    loss_arm_end = int(rows[-1].get("link_loss_while_armed", 0))
 
     return {
         "frames": len(rows),
         "duration_s": round(dt_total, 2),
         "telem_rate_hz": round((len(rows) - 1) / dt_total, 2),
         "packet_loss_pct": round(pkt_loss_pct, 2),
+        "esp_health": {
+            "uptime_start_s": rows[0].get("uptime_s"),
+            "uptime_end_s": rows[-1].get("uptime_s"),
+            "uptime_monotonic": uptime_monotonic,
+            "boot_count_start": boot_start,
+            "boot_count_end": boot_end,
+            "reboot_detected": reboot_detected,
+            "reset_reason": rows[-1].get("reset_reason"),
+            "wifi_rssi_dbm_mean": round(statistics.mean(rssis), 1) if rssis else None,
+            "wifi_rssi_dbm_min": min(rssis) if rssis else None,
+            "link_loss_total_end": loss_tot_end,
+            "link_loss_total_in_session": max(0, loss_tot_end - loss_tot_start),
+            "link_loss_while_armed_end": loss_arm_end,
+            "link_loss_while_armed_in_session": max(0, loss_arm_end - loss_arm_start),
+            "max_rc_gap_ms_end": int(rows[-1].get("max_rc_gap_ms", 0)),
+            "rc_gap_ms_p95": round(pct(rc_gaps, 0.95), 1) if rc_gaps else None,
+            "rc_gap_ms_max_in_session": int(max(rc_gaps)) if rc_gaps else 0,
+        },
         "rtt_ms": {
             "mean": round(statistics.mean(rtts), 2) if rtts else None,
             "p50": round(pct(rtts, 0.50), 2) if rtts else None,
@@ -269,7 +348,7 @@ def analyze_hover_calibration(rows: list[dict]) -> dict:
         "hover_pwm_median": med_pwm,
         "hover_pwm_mean": round(statistics.mean(thrs), 1),
         "hover_pwm_p25_p75": [round(pct(thrs, 0.25), 1), round(pct(thrs, 0.75), 1)],
-        "recommended_min_pwm": max(1070, med_pwm - 150),
+        "recommended_min_pwm": max(1090, med_pwm - 150),
         "recommended_max_pwm": min(1950, med_pwm + 250),
         "mean_vbat_v": round(statistics.mean(vbats), 2) if vbats else None,
         "sender_flag": f"--hover-pwm {med_pwm}",
@@ -414,7 +493,7 @@ def main() -> None:
 
     print("=== chong-fly flight_logger.py ===")
     print(f"Subcommand  : {cmd}")
-    print(f"Listen UDP  : {args.bind_ip}:{args.port} (264-byte FlightTelemUdpPacket 0xCF52)")
+    print(f"Listen UDP  : {args.bind_ip}:{args.port} (282-byte FlightTelemUdpPacket 0xCF52)")
     print(f"Active ping : {args.active_ping} ({args.esp_ip}:{args.esp_port} in M0_SENSORS if enabled)")
     print(f"Duration    : {f'{args.duration:.1f} s' if args.duration > 0 else 'until Ctrl+C'}")
     print(f"Output CSV  : {csv_path}")
@@ -430,7 +509,7 @@ def main() -> None:
         if cmd == "cal-hover":
             print("  2. Hover Calibration (`cal-hover`):")
             print("     - Fly steady hover in M3_NORMAL at z = 0.3..0.8 m for 5-10 s (|vz| < 0.10 m/s, tilt < 10 deg).")
-            print("     - Outputs median hover_pwm, min_pwm = max(1070, hover-150), max_pwm = hover+250.")
+            print("     - Outputs median hover_pwm, min_pwm = max(1090, hover-150), max_pwm = hover+250.")
         elif cmd == "cal-attitude":
             print(f"  2. Attitude Tau Calibration (`cal-attitude --axis {getattr(args, 'axis', 'roll')}`):")
             print("     - Execute 3-5 crisp stick steps (>=150 us from 1500, held ~0.4 s) in M2/M3.")
@@ -494,9 +573,9 @@ def main() -> None:
                     last_print = now
                     print(
                         f"\r[{row['mode']:<12}] n={len(rows):5d} RTT={row['rtt_ms']:5.1f}ms "
-                        f"CRSF={row['crsf_period_us']:5d}us crcErr={row['msp_crc_errors']} | "
-                        f"ages(att={row['msp_att_age_ms']} alt={row['alt_age_ms']} tof={row['tof_age_ms']})ms | "
-                        f"z={row['alt_height_m']:4.2f}m V={row['vbat_v']:5.2f}V hEst={row['hover_est_pwm']}  ",
+                        f"RSSI={row['wifi_rssi_dbm']:4d}dBm gap={row['max_rc_gap_ms']}ms loss={row['link_loss_total']}({row['link_loss_while_armed']}) "
+                        f"CRSF={row['crsf_period_us']:5d}us | "
+                        f"z={row['alt_height_m']:4.2f}m V={row['vbat_v']:5.2f}V up={row['uptime_s']:.0f}s  ",
                         end="",
                         flush=True,
                     )
