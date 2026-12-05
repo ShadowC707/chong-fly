@@ -42,7 +42,16 @@ struct FlightHardwareConfig {
 
     // Control loop & failsafe timing
     uint32_t control_period_ms = 20;  // 50 Hz deterministic control & CRSF loop
-    uint32_t udp_timeout_ms = 200;    // 200 ms Wi-Fi watchdog failsafe -> DISARM
+    // Two-stage RC failsafe. "Silence" = time since the last valid RC packet (UDP 0xCF54):
+    //   silence <= rc_hold_gap_ms                       -> normal flight
+    //   rc_hold_gap_ms < silence <= rc_disarm_gap_ms    -> STAGE1 "RC HOLD": roll/pitch/yaw centred (Betaflight
+    //                                                      ANGLE levels the craft), ARM kept; M3/M4 throttle slides
+    //                                                      down, M1/M2/M5 AltitudeHold holds the current height
+    //   silence > rc_disarm_gap_ms                      -> STAGE2: DISARM (LINK_LOSS_DISARM, no kill latch), then
+    //                                                      the CRSF burst + silence below
+    uint32_t rc_hold_gap_ms = 200;
+    uint32_t rc_disarm_gap_ms = 800;
+    float rc_hold_throttle_slide_us_per_s = 150.0f;  // STAGE1 throttle slide-down rate (floor = bf_motor_idle_pwm)
     uint8_t disarm_burst_frames = 5;  // 5 frames (100 ms) of DISARM before CRSF silence
 
     // Matched Betaflight configuration constants
@@ -79,6 +88,10 @@ struct FlightHardwareConfig {
 };
 
 constexpr FlightHardwareConfig kDefaultFlightConfig{};
+
+static_assert(kDefaultFlightConfig.rc_hold_gap_ms > 0 &&
+                  kDefaultFlightConfig.rc_hold_gap_ms < kDefaultFlightConfig.rc_disarm_gap_ms,
+              "RC failsafe: STAGE1 (hold) threshold must be positive and below the STAGE2 (disarm) threshold");
 
 } // namespace config
 } // namespace chong_fly

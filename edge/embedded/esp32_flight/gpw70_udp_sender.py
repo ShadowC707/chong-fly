@@ -67,6 +67,7 @@ STATUS_ALT_FAIL_HOLD = 1 << 8
 STATUS_ALT_FAIL_MANUAL = 1 << 9
 STATUS_TOF_400K = 1 << 10
 STATUS_HOVER_NVS = 1 << 12
+STATUS_RC_HOLD = 1 << 13  # ESP is ARMED and in STAGE1 RC HOLD (RC silent > 200 ms)
 
 MODE_NAMES = {
     0: "M0:SENSORS",
@@ -603,6 +604,8 @@ def main() -> None:
                         sflags_hud = int(telem["status_flags"])
                         if (sflags_hud & STATUS_KILL) or kill_latched:
                             st = "\033[1;31mKILL!!!\033[0m"
+                        elif sflags_hud & STATUS_RC_HOLD:
+                            st = "\033[1;33mRC HOLD\033[0m"
                         elif not (sflags_hud & STATUS_LINK_OK):
                             st = "\033[1;31mRC LOSS\033[0m"
                         elif sflags_hud & STATUS_ARMED:
@@ -645,6 +648,11 @@ def main() -> None:
                         alerts = ""
                         if rst_s in ("BROWNOUT", "PANIC", "INT_WDT", "TASK_WDT", "WDT", "PWR_GLITCH", "CPU_LOCKUP"):
                             alerts += f" \033[1;33m[RST:{rst_s}]\033[0m"
+                        if sflags & STATUS_RC_HOLD:
+                            alerts += " \033[1;33m!!! RC HOLD: no RC from sender, craft levelled, throttle sliding !!!\033[0m"
+                            if now - last_crit_bell >= 0.8:
+                                last_crit_bell = now
+                                sys.stdout.write("\a")
                         if sflags & (STATUS_ALT_FAIL_HOLD | STATUS_ALT_FAIL_MANUAL):
                             alerts += " \033[1;31m!!! ALT FAIL — MANUAL !!!\033[0m"
                             if now - last_crit_bell >= 0.8:

@@ -62,6 +62,7 @@ static constexpr uint16_t kStatusAltFailManualLatch = (1u << 9);
 static constexpr uint16_t kStatusTofI2c400kFallback = (1u << 10);
 static constexpr uint16_t kStatusAltGain1x          = (1u << 11);
 static constexpr uint16_t kStatusHoverFromNvs       = (1u << 12); // 1 = loaded from NVS, 0 = set by sender
+static constexpr uint16_t kStatusRcHold             = (1u << 13); // 1 = ARMED and in STAGE1 RC HOLD (RC silent > rc_hold_gap_ms)
 
 #pragma pack(push, 1)
 
@@ -154,8 +155,8 @@ struct FlightTelemUdpPacket {
     uint16_t boot_count;            // Persistent NVS boot counter (detects any reboot)
     uint8_t  reset_reason;          // esp_reset_reason_t code at boot
     int8_t   wifi_rssi_dbm;         // STA or connected SoftAP client RSSI in dBm (-127 if N/A)
-    uint16_t link_loss_total;       // Watchdog (>200 ms) trips regardless of arm state
-    uint16_t link_loss_while_armed; // Watchdog (>200 ms) trips while drone was ARMED
+    uint16_t link_loss_total;       // RC gaps > rc_hold_gap_ms (200 ms) = STAGE1 RC HOLD events, any arm state
+    uint16_t link_loss_while_armed; // Same gaps while ARMED (STAGE1 hold; STAGE2 disarm shows as reason LINK_LOSS_DISARM)
     uint16_t rc_gap_ms;             // Current 20 ms tick RC packet gap / silence age in ms
     uint16_t max_rc_gap_1s_ms;      // Rolling 1.0 s (50-tick) peak RC gap in ms
     uint16_t max_rc_gap_ms;         // All-time uptime peak RC gap since first RC packet in ms

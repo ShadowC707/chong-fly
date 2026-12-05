@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "../include/altitude_hold.hpp"
 #include "../include/flight_modes.hpp"
@@ -12,6 +13,40 @@
 using namespace chong_fly::control;
 using namespace chong_fly::protocol;
 using namespace chong_fly::filters;
+
+// Small harness for the two-stage RC failsafe tests: one 20 ms control tick per step(silence_ms).
+struct Rig {
+    FlightModeManager mgr;
+    PilotInput pin{};
+    AutoLeaseInput lease{};
+    AttitudeFeedback att{0.0f, 0.0f, true};
+    OpticalFlowOutput flow{};
+    float slant_m = 0.482f;    // + 0.018 m emitter offset = 0.500 m height
+    float t = 10.0f;
+    uint32_t seq = 1000;
+    bool fresh_lease = false;  // M5: re-issue a valid AUTO lease every tick
+
+    Rig() { pin.rc_silence_ms = 0; }
+
+    ModeStepOutput step(uint32_t silence_ms) {
+        pin.rc_silence_ms = silence_ms;
+        const uint32_t now_us = static_cast<uint32_t>(std::llround(static_cast<double>(t) * 1e6));
+        if (fresh_lease) {
+            lease.valid = true;
+            lease.ttl_ms = 30;
+            lease.received_us = now_us;
+            lease.sensor_seq_echo = seq;
+            lease.trpy_pwm[1] = 1560;
+            lease.trpy_pwm[2] = 1440;
+            lease.trpy_pwm[3] = 1530;
+        }
+        const AltitudeSample smp{slant_m, 0.0f, 0.0f, t, true};
+        const ModeStepOutput o = mgr.step(pin, lease, att, smp, flow, 0.0f, t, 0.02f, seq, now_us);
+        ++seq;
+        t += 0.02f;
+        return o;
+    }
+};
 
 int main() {
     FlightModeManager mgr;
@@ -21,7 +56,7 @@ int main() {
 
     // 1. Boot in M0_SENSORS, M1 refused because hover_pwm is not calibrated
     PilotInput p{};
-    p.link_ok = true;
+    p.rc_silence_ms = 0;  // RC healthy (the default means "no link" -> DISARM)
     p.req_mode = FlightMode::M1_HOVER;
     AltitudeSample s{0.482f, 0.0f, 0.0f, 1.00f, true}; // 0.482 + 0.018 = 0.500 m
     auto out = mgr.step(p, no_auto, level_att, s, zero_flow, 0.0f, 1.00f, 0.02f, 1);
@@ -126,11 +161,11 @@ int main() {
     wp.raw_ch[4] = 1900;  // ARM request
     wp.flags = kRcFlagSetHoverPwm | kRcFlagEnableAuto;
     wp.hover_cal_pwm = 1300;
-    const uint32_t timeout_ms = chong_fly::config::kDefaultFlightConfig.udp_timeout_ms; // 200 ms
+    const uint32_t timeout_ms = chong_fly::config::kDefaultFlightConfig.rc_hold_gap_ms; // STAGE1 threshold, 200 ms
 
     uint32_t now_ms = 10000u;
     uint32_t last_rx_ms = 10000u;
-    wp.link_ok = is_rc_link_alive(true, now_ms, last_rx_ms, timeout_ms);
+    wp.rc_silence_ms = safe_age_u32(now_ms, last_rx_ms);
     out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.00f, true},
                       zero_flow, 0.0f, 5.00f, 0.02f, 200, 5000000u);
     assert(out.active_mode == FlightMode::M3_NORMAL);
@@ -142,7 +177,8 @@ int main() {
     last_rx_ms = now_ms + 1u;  // Core 0 updated 1 ms after Core 1 read now_ms
     assert(safe_age_u32(now_ms, last_rx_ms) == 0u);
     assert(is_rc_link_alive(true, now_ms, last_rx_ms, timeout_ms));
-    wp.link_ok = is_rc_link_alive(true, now_ms, last_rx_ms, timeout_ms);
+    wp.rc_silence_ms = safe_age_u32(now_ms, last_rx_ms);
+    assert(wp.rc_silence_ms == 0u);
     out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.02f, true},
                       zero_flow, 0.0f, 5.02f, 0.02f, 201, 5020000u);
     assert(out.armed);
@@ -177,8 +213,8 @@ int main() {
     const uint32_t rx_pre_wrap = 0xFFFFFFF0u;
     const uint32_t now_post_wrap_ok = 0x00000020u;
     assert(safe_age_u32(now_post_wrap_ok, rx_pre_wrap) == 48u);
-    wp.link_ok = is_rc_link_alive(true, now_post_wrap_ok, rx_pre_wrap, timeout_ms);
-    assert(wp.link_ok);
+    wp.rc_silence_ms = safe_age_u32(now_post_wrap_ok, rx_pre_wrap);
+    assert(wp.rc_silence_ms == 48u);
     out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.08f, true},
                       zero_flow, 0.0f, 5.08f, 0.02f, 204, 0x00000020u);
     assert(out.armed);
@@ -187,17 +223,27 @@ int main() {
     assert(safe_age_u32(0xFFFFFFFFu, 0x00000000u) == 0u);
     assert(is_rc_link_alive(true, 0xFFFFFFFFu, 0x00000000u, timeout_ms));
 
-    // 8c. Genuine timeout across wraparound: last_rx = 0xFFFFFFF0, now = 0x000000D0 -> 224 ms > 200 ms -> DISARM!
+    // 8c. Genuine gap across wraparound: last_rx = 0xFFFFFFF0, now = 0x000000D0 -> 224 ms > 200 ms.
+    //     Two-stage failsafe: that is STAGE1 RC HOLD (armed, held), no longer an instant DISARM.
     const uint32_t now_post_wrap_timeout = 0x000000D0u;
     assert(safe_age_u32(now_post_wrap_timeout, rx_pre_wrap) == 224u);
-    wp.link_ok = is_rc_link_alive(true, now_post_wrap_timeout, rx_pre_wrap, timeout_ms);
-    assert(!wp.link_ok);
+    assert(!is_rc_link_alive(true, now_post_wrap_timeout, rx_pre_wrap, timeout_ms));
+    wp.rc_silence_ms = safe_age_u32(now_post_wrap_timeout, rx_pre_wrap);
     out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.10f, true},
                       zero_flow, 0.0f, 5.10f, 0.02f, 205, 0x000000D0u);
-    assert(!out.armed);
+    assert(out.armed && out.rc_hold && out.rc_stage == RcLinkStage::HOLD);
+    assert(out.reason != ModeReason::LINK_LOSS_DISARM && out.crsf_ch[4] == 1900);
+
+    // 8d. Genuine STAGE2 across wraparound: last_rx = 0xFFFFFFF0, now = 0x00000330 -> 832 ms > 800 ms -> DISARM
+    const uint32_t now_post_wrap_dead = 0x00000330u;
+    assert(safe_age_u32(now_post_wrap_dead, rx_pre_wrap) == 832u);
+    wp.rc_silence_ms = safe_age_u32(now_post_wrap_dead, rx_pre_wrap);
+    out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.12f, true},
+                      zero_flow, 0.0f, 5.12f, 0.02f, 206, 0x00000330u);
+    assert(!out.armed && !out.rc_hold && !out.kill_latched);
     assert(out.reason == ModeReason::LINK_LOSS_DISARM);
     assert(out.crsf_ch[2] == 1000 && out.crsf_ch[4] == 1000);
-    std::printf("[PASS] 8. 49.7-day millis() wraparound (48 ms OK, boundary race=0, 224 ms -> DISARM) verified\n");
+    std::printf("[PASS] 8. 49.7-day millis() wraparound (48 ms OK, boundary race=0, 224 ms -> STAGE1 hold, 832 ms -> DISARM) verified\n");
 
     // 9. M3 throttle slew = 1200 us/s (24 us per 20 ms tick -> full 1000..2000 in 42 ticks = 0.84 s) & idle = 1090
     static_assert(sizeof(FlightTelemUdpPacket) == 282, "Telemetry packet must be 282 bytes");
@@ -206,7 +252,7 @@ int main() {
 
     FlightModeManager slew_mgr;
     PilotInput sp{};
-    sp.link_ok = true;
+    sp.rc_silence_ms = 0;
     sp.req_mode = FlightMode::M3_NORMAL;
     sp.raw_ch[2] = 1000;
     sp.raw_ch[4] = 1900;  // ARM at min throttle
@@ -272,7 +318,7 @@ int main() {
     assert(nvs_mgr.hover_from_nvs());
 
     PilotInput np{};
-    np.link_ok = true;
+    np.rc_silence_ms = 0;
     np.req_mode = FlightMode::M1_HOVER;
     np.raw_ch[2] = 1000;
     np.raw_ch[4] = 1900;  // ARM in M1 using NVS-loaded calibration
@@ -371,7 +417,7 @@ int main() {
         return o;
     };
     PilotInput kp{};
-    kp.link_ok = true;
+    kp.rc_silence_ms = 0;
     kp.req_mode = FlightMode::M0_SENSORS;
     ModeStepOutput ko = keep_step(kp, level_att);                 // disarmed idle in M0
     kp.req_mode = FlightMode::M3_NORMAL;
@@ -379,10 +425,10 @@ int main() {
     kp.raw_ch[4] = 1900;
     ko = keep_step(kp, level_att);                                // armed in M3
     assert(ko.armed);
-    kp.link_ok = false;
-    ko = keep_step(kp, level_att);                                // link loss -> disarm
+    kp.rc_silence_ms = 900;                                       // > rc_disarm_gap_ms (800)
+    ko = keep_step(kp, level_att);                                // link loss -> STAGE2 disarm
     assert(!ko.armed && ko.reason == ModeReason::LINK_LOSS_DISARM);
-    kp.link_ok = true;
+    kp.rc_silence_ms = 0;
     kp.raw_ch[4] = 1000;
     ko = keep_step(kp, level_att);                                // link back, disarmed
     kp.raw_ch[4] = 1900;
@@ -406,6 +452,337 @@ int main() {
     assert(!ko.armed);
     std::printf("[PASS] 12. NVS hover_pwm survives KILL / link loss / >60 deg / M0 / idle (never auto-erased)\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (12/12) ===\n");
+    // ======================= Two-stage RC failsafe (STAGE1 RC HOLD -> STAGE2 DISARM) =======================
+
+    // 13. Thresholds 200 / 800 ms, fail-safe defaults, STAGE2 = plain DISARM without kill latch
+    {
+        const auto& cfg = chong_fly::config::kDefaultFlightConfig;
+        assert(cfg.rc_hold_gap_ms == 200u && cfg.rc_disarm_gap_ms == 800u);
+        assert(std::abs(cfg.rc_hold_throttle_slide_us_per_s - 150.0f) < 1e-4f);
+        const FlightModeManager sm;
+        assert(sm.rc_link_stage(0) == RcLinkStage::OK && sm.rc_link_stage(170) == RcLinkStage::OK);
+        assert(sm.rc_link_stage(200) == RcLinkStage::OK && sm.rc_link_stage(201) == RcLinkStage::HOLD);
+        assert(sm.rc_link_stage(800) == RcLinkStage::HOLD && sm.rc_link_stage(801) == RcLinkStage::DISARM);
+        assert(sm.rc_link_stage(0xFFFFFFFFu) == RcLinkStage::DISARM);
+        assert(PilotInput{}.rc_silence_ms == 0xFFFFFFFFu);  // a forgotten assignment means "no link" -> DISARM
+
+        Rig r;  // armed in M3, sticks deflected, mid throttle
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        r.pin.raw_ch[0] = 1700;
+        r.pin.raw_ch[1] = 1350;
+        r.pin.raw_ch[3] = 1600;
+        r.pin.raw_ch[2] = 1500;
+        for (int i = 0; i < 80; ++i) o = r.step(0);
+        assert(o.crsf_ch[2] > 1450 && o.crsf_ch[0] > 1500 && o.crsf_ch[1] < 1500 && o.crsf_ch[3] > 1500);
+
+        o = r.step(170);  // a 170 ms gap: nothing happens, the craft keeps following the sticks
+        assert(o.armed && !o.rc_hold && o.rc_stage == RcLinkStage::OK && o.crsf_ch[0] > 1500);
+        o = r.step(200);  // exactly 200 ms is still normal (the threshold is "greater than")
+        assert(o.armed && !o.rc_hold && o.crsf_ch[0] > 1500);
+        o = r.step(201);  // STAGE1: armed, sticks centred, ARM kept, no disarm, no kill latch
+        assert(o.armed && o.rc_hold && o.rc_stage == RcLinkStage::HOLD);
+        assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500 && o.crsf_ch[4] == 1900);
+        assert(!o.kill_latched && o.reason != ModeReason::LINK_LOSS_DISARM);
+        o = r.step(800);
+        assert(o.armed && o.rc_hold);
+        o = r.step(801);  // STAGE2: DISARM like before, but WITHOUT latching kill
+        assert(!o.armed && !o.rc_hold && o.rc_stage == RcLinkStage::DISARM);
+        assert(o.reason == ModeReason::LINK_LOSS_DISARM && !o.kill_latched);
+        assert(o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+        o = r.step(0);  // RC is back; the throttle stick is still mid -> no re-arm
+        assert(!o.armed);
+        r.pin.raw_ch[2] = 1000;  // ARM switch is still up: re-arms as soon as the stick is low (no KILL reset needed)
+        o = r.step(0);
+        assert(o.armed && !o.kill_latched);
+
+        Rig q;  // a single 900 ms silence from normal flight disarms at once
+        q.pin.req_mode = FlightMode::M3_NORMAL;
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        o = q.step(0);
+        assert(o.armed);
+        o = q.step(900);
+        assert(!o.armed && o.reason == ModeReason::LINK_LOSS_DISARM && !o.kill_latched);
+    }
+    std::printf("[PASS] 13. Failsafe thresholds: 170/200 ms normal, 201..800 ms STAGE1 hold, >800 ms DISARM (no kill latch)\n");
+
+    // 14. M3 STAGE1: throttle slides down 150 us/s from the CURRENT value, floor = motor idle, never upwards;
+    //     returning after 500 ms resumes through the normal 1200 us/s slew (no jump)
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.raw_ch[0] = 1700;
+        r.pin.raw_ch[2] = 1500;
+        for (int i = 0; i < 80; ++i) o = r.step(0);
+        const uint16_t cruise = o.crsf_ch[2];
+        assert(cruise >= 1460 && cruise <= 1465);
+
+        uint16_t prev = cruise;
+        for (uint32_t sil = 220; sil <= 500; sil += 20) {  // 15 ticks = 300 ms inside a 500 ms outage
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold && o.crsf_ch[0] == 1500 && o.crsf_ch[4] == 1900);
+            assert(o.crsf_ch[2] <= prev && prev - o.crsf_ch[2] <= 4);  // 150 us/s = 3 us per 20 ms tick (+1 rounding)
+            prev = o.crsf_ch[2];
+        }
+        const int slid = static_cast<int>(cruise) - static_cast<int>(prev);
+        assert(slid >= 43 && slid <= 47);  // 15 ticks * 3 us = 45 us
+
+        o = r.step(0);  // link back: continues from the slid-down value, climbs at most 24 us/tick, sticks live at once
+        assert(!o.rc_hold && o.armed && o.rc_stage == RcLinkStage::OK && o.crsf_ch[0] > 1500);
+        assert(o.crsf_ch[2] >= prev && o.crsf_ch[2] - prev <= 25);
+        uint16_t last = o.crsf_ch[2];
+        for (int i = 0; i < 6; ++i) {
+            o = r.step(0);
+            assert(o.crsf_ch[2] >= last && o.crsf_ch[2] - last <= 25);
+            last = o.crsf_ch[2];
+        }
+        assert(last == cruise);  // back to the pilot's throttle
+
+        // Floor: with the throttle only a few us above idle (1090) the slide stops AT idle
+        Rig low;
+        low.pin.req_mode = FlightMode::M3_NORMAL;
+        low.pin.raw_ch[4] = 1900;
+        o = low.step(0);
+        o = low.step(0);
+        low.pin.raw_ch[2] = 1109;  // -> ~1094 us
+        for (int i = 0; i < 40; ++i) o = low.step(0);
+        assert(o.crsf_ch[2] > 1090 && o.crsf_ch[2] < 1100);
+        prev = o.crsf_ch[2];
+        for (uint32_t sil = 220; sil <= 700; sil += 20) {
+            o = low.step(sil);
+            assert(o.rc_hold && o.crsf_ch[2] <= prev && o.crsf_ch[2] >= 1090);
+            prev = o.crsf_ch[2];
+        }
+        assert(prev == 1090);
+
+        // Below idle (armed at throttle 1000) the hold never RAISES the throttle to idle
+        Rig zero;
+        zero.pin.req_mode = FlightMode::M3_NORMAL;
+        zero.pin.raw_ch[4] = 1900;
+        o = zero.step(0);
+        o = zero.step(0);
+        assert(o.armed && o.crsf_ch[2] == 1000);
+        for (uint32_t sil = 220; sil <= 500; sil += 20) {
+            o = zero.step(sil);
+            assert(o.rc_hold && o.crsf_ch[2] == 1000);
+        }
+    }
+    std::printf("[PASS] 14. M3 hold: -150 us/s from the current throttle, floor idle 1090, never up; 500 ms outage resumes smoothly\n");
+
+    // 15. M1 STAGE1 (calibrated hover 1300): AltitudeHold holds the height measured when STAGE1 began
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M1_HOVER;
+        r.pin.flags = kRcFlagSetHoverPwm;
+        r.pin.hover_cal_pwm = 1300;
+        ModeStepOutput o = r.step(0);
+        assert(o.active_mode == FlightMode::M1_HOVER);
+        r.pin.flags = 0;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M1_HOVER);
+        r.pin.target_alt_mm = 500;
+        for (int i = 0; i < 40; ++i) o = r.step(0);
+        assert(o.target_height_mm == 500);
+        // The craft drifts up to 0.65 m (1 cm per tick: a bigger jump would be rejected as ABRUPT_RANGE_JUMP)
+        // while the pilot's target stays 0.50 m.
+        for (int i = 1; i <= 15; ++i) {
+            r.slant_m = 0.482f + 0.01f * static_cast<float>(i);
+            o = r.step(0);
+            assert(!o.alt_fail_hold && o.active_mode == FlightMode::M1_HOVER);
+        }
+        for (int i = 0; i < 10; ++i) o = r.step(0);
+        assert(std::abs(static_cast<int>(o.computed_height_mm) - 650) <= 2 && o.target_height_mm == 500);
+        r.pin.raw_ch[0] = 1650;  // sticks go stale with deflection; they must be ignored in STAGE1
+        r.pin.raw_ch[1] = 1400;
+        r.pin.raw_ch[3] = 1600;
+        uint16_t prev = o.crsf_ch[2];
+        float drift = 0.0f;
+        for (uint32_t sil = 220; sil <= 700; sil += 20) {
+            drift += 0.003f;  // the craft keeps climbing (3 mm/tick) while RC is down: the latch must not follow
+            r.slant_m = 0.632f + drift;
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold && o.active_mode == FlightMode::M1_HOVER);
+            assert(o.target_height_mm == 650);  // latched at STAGE1 start, not the pilot's 500 and not the live height
+            assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500 && o.crsf_ch[4] == 1900);
+            assert(std::abs(static_cast<int>(o.crsf_ch[2]) - static_cast<int>(prev)) <= 4);  // AltitudeHold slew
+            prev = o.crsf_ch[2];
+        }
+        assert(o.computed_height_mm > 700);  // it really did climb during the hold (target stayed at 650)
+        o = r.step(0);  // back: the pilot's target again, throttle continuous
+        assert(!o.rc_hold && o.armed && o.target_height_mm == 500);
+        assert(std::abs(static_cast<int>(o.crsf_ch[2]) - static_cast<int>(prev)) <= 4);
+    }
+    std::printf("[PASS] 15. M1 hold: height latched at STAGE1 start (650 mm, not the pilot's 500), R/P/Y centred, throttle continuous\n");
+
+    // 16. M4 STAGE1: slide down; on return a ramp (M4 is otherwise an unslewed pass-through) instead of a jump
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.req_mode = FlightMode::M4_UNLIMITED;
+        r.pin.flags = kRcFlagM4UnlockCombo;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M4_UNLIMITED);
+        r.pin.raw_ch[2] = 1600;
+        o = r.step(0);
+        assert(o.crsf_ch[2] == 1600);  // M4 passes the stick straight through
+        uint16_t prev = 1600;
+        for (uint32_t sil = 220; sil <= 700; sil += 20) {  // 25 ticks * 3 us = 75 us
+            o = r.step(sil);
+            assert(o.rc_hold && o.active_mode == FlightMode::M4_UNLIMITED);
+            assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500);
+            assert(o.crsf_ch[2] <= prev && prev - o.crsf_ch[2] <= 4);
+            prev = o.crsf_ch[2];
+        }
+        assert(prev >= 1523 && prev <= 1527);
+        r.pin.raw_ch[2] = 1900;  // the stick moved while RC was down
+        int ticks = 0;
+        do {
+            o = r.step(0);
+            ++ticks;
+            assert(!o.rc_hold && o.crsf_ch[2] > prev && o.crsf_ch[2] - prev <= 25);
+            prev = o.crsf_ch[2];
+        } while (prev != 1900 && ticks < 40);
+        assert(prev == 1900 && ticks >= 15);  // ~375 us at 24 us/tick, not one jump
+        r.pin.raw_ch[2] = 1200;               // ramp is over: plain pass-through again
+        o = r.step(0);
+        assert(o.crsf_ch[2] == 1200);
+    }
+    std::printf("[PASS] 16. M4 hold: slide down, then a 24 us/tick ramp on return (no throttle jump), pass-through afterwards\n");
+
+    // 17. KILL and >60 deg tilt stay INSTANT during STAGE1
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.raw_ch[2] = 1400;
+        for (int i = 0; i < 30; ++i) o = r.step(0);
+        o = r.step(300);
+        assert(o.armed && o.rc_hold);
+        r.pin.flags = kRcFlagKill;
+        o = r.step(300);
+        assert(!o.armed && !o.rc_hold && o.kill_latched && o.reason == ModeReason::KILL_SWITCH);
+        assert(o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+
+        Rig t2;
+        t2.pin.req_mode = FlightMode::M3_NORMAL;
+        t2.pin.raw_ch[4] = 1900;
+        o = t2.step(0);
+        o = t2.step(0);
+        t2.pin.raw_ch[2] = 1400;
+        for (int i = 0; i < 30; ++i) o = t2.step(0);
+        o = t2.step(300);
+        assert(o.armed && o.rc_hold);
+        t2.att = AttitudeFeedback{65.0f, 0.0f, true};
+        o = t2.step(300);
+        assert(!o.armed && o.kill_latched && o.reason == ModeReason::TILT_OVER_60_DISARM);
+        t2.att = AttitudeFeedback{0.0f, 0.0f, true};
+        t2.pin.raw_ch[4] = 1000;  // ARM low + throttle low would clear the latch on a healthy link ...
+        t2.pin.raw_ch[2] = 1000;
+        o = t2.step(300);         // ... but not while RC is merely in STAGE1
+        assert(!o.armed && o.kill_latched);
+        o = t2.step(0);
+        assert(!o.armed && !o.kill_latched);
+    }
+    std::printf("[PASS] 17. KILL and >60 deg tilt are instant inside STAGE1 (kill latched, as before)\n");
+
+    // 18. STAGE1 while DISARMED: stale ARM switch / mode request are ignored (no arming on a degraded link)
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        ModeStepOutput o = r.step(300);
+        assert(!o.armed && !o.rc_hold && o.rc_stage == RcLinkStage::HOLD);
+        assert(o.active_mode == FlightMode::M0_SENSORS && o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+        o = r.step(500);
+        assert(!o.armed && o.active_mode == FlightMode::M0_SENSORS);
+        o = r.step(0);  // healthy RC: the mode request and the ARM switch take effect in the same tick
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL && o.rc_stage == RcLinkStage::OK);
+
+        // Already in M3, disarmed, ARM switch just flipped up (stale in STAGE1): must NOT arm until RC is healthy
+        Rig q;
+        q.pin.req_mode = FlightMode::M3_NORMAL;
+        q.pin.raw_ch[4] = 1000;
+        for (int i = 0; i < 5; ++i) o = q.step(0);
+        assert(!o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        q.pin.raw_ch[4] = 1900;
+        for (uint32_t sil = 220; sil <= 600; sil += 20) {
+            o = q.step(sil);
+            assert(!o.armed && !o.rc_hold && o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+        }
+        o = q.step(0);
+        assert(o.armed && o.rc_stage == RcLinkStage::OK);
+    }
+    std::printf("[PASS] 18. STAGE1 while disarmed: no arming, no mode change until RC is healthy again\n");
+
+    // 19. M5 AUTO armed: STAGE1 holds the height, ignores the AUTO lease and the mode state; the
+    //     expired lease is handled normally (M2 handover) once RC is back
+    {
+        Rig r;
+        r.fresh_lease = true;
+        r.pin.req_mode = FlightMode::M1_HOVER;
+        r.pin.flags = kRcFlagSetHoverPwm | kRcFlagEnableAuto;
+        r.pin.hover_cal_pwm = 1300;
+        ModeStepOutput o = r.step(0);
+        assert(o.active_mode == FlightMode::M1_HOVER);
+        r.pin.flags = kRcFlagEnableAuto;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M1_HOVER);
+        r.pin.req_mode = FlightMode::M5_AUTO;
+        o = r.step(0);
+        o = r.step(0);
+        assert(o.active_mode == FlightMode::M5_AUTO && o.crsf_ch[0] == 1560);  // AUTO setpoint is applied
+        r.fresh_lease = false;  // the Pi stops too; its lease would expire within 30 ms
+        for (uint32_t sil = 220; sil <= 500; sil += 20) {
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold && o.active_mode == FlightMode::M5_AUTO);
+            assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500);
+            assert(o.target_height_mm == 500);
+        }
+        r.pin.raw_ch[0] = 1750;  // deflected sticks in STAGE1 data must not trigger the stick override
+        o = r.step(520);
+        assert(o.armed && o.rc_hold && o.active_mode == FlightMode::M5_AUTO && o.crsf_ch[0] == 1500);
+        r.pin.raw_ch[0] = 1500;
+        o = r.step(0);
+        assert(!o.rc_hold && o.active_mode == FlightMode::M2_CALM && o.reason == ModeReason::AUTO_LEASE_EXPIRED);
+    }
+    std::printf("[PASS] 19. M5 hold: mode and AUTO lease frozen, height held, lease expiry handled after RC returns\n");
+
+    // 20. A STAGE1 episode that ends is invisible afterwards: repeating it gives the same result (no latched state)
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.raw_ch[2] = 1500;
+        for (int i = 0; i < 60; ++i) o = r.step(0);
+        const uint16_t cruise = o.crsf_ch[2];
+        for (int round = 0; round < 3; ++round) {
+            for (uint32_t sil = 220; sil <= 400; sil += 20) o = r.step(sil);
+            assert(o.rc_hold && o.crsf_ch[2] < cruise);
+            for (int i = 0; i < 12; ++i) o = r.step(0);
+            assert(!o.rc_hold && o.armed && o.crsf_ch[2] == cruise);
+        }
+    }
+    std::printf("[PASS] 20. Repeated STAGE1 episodes leave no residue (throttle returns to the pilot's value every time)\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (20/20) ===\n");
     return 0;
 }

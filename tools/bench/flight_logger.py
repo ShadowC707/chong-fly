@@ -161,6 +161,7 @@ def decode_telem(data: bytes, rx_mono_us: int) -> dict | None:
         "reason": REASON_NAMES.get(f[8], str(f[8])),
         "status_flags": f[9],
         "armed": int(bool(f[9] & 0x01)),
+        "rc_hold": int(bool(f[9] & (1 << 13))),  # ARMED and held by the STAGE1 RC failsafe
         "hover_cal_pwm": f[10],
         "hover_cal_src": ("NVS" if (f[9] & (1 << 12)) else "sender") if (f[9] & (1 << 7)) else "none",
         "hover_est_pwm": f[11],

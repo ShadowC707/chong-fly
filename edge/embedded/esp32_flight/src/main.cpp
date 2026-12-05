@@ -771,15 +771,16 @@ static void task_control_core1(void* /*arg*/) {
         const float dt_s = safe_age_u32(now_us, last_step_us) * 1e-6f;
         last_step_us = now_us;
 
-        // 2. Evaluate 200 ms UDP watchdog (counts both disarmed & armed trips + max gaps!)
+        // 2. RC link statistics (counts every gap > rc_hold_gap_ms = STAGE1 event, armed or not, + max gaps).
+        //    The failsafe decision itself (OK / STAGE1 HOLD / STAGE2 DISARM) is taken in FlightModeManager
+        //    from the silence age below; thresholds live in flight_pins.hpp.
         const RcLinkStats rc_stats = link_mon.update(
             rc_snap.ever_received,
             now_ms,
             rc_snap.last_rx_ms,
             rc_snap.max_pkt_gap_since_read_ms,
-            CFG.udp_timeout_ms,
+            CFG.rc_hold_gap_ms,
             prev_step_armed);
-        const bool link_ok = rc_stats.link_ok;
 
         PilotInput pin{};
         for (int i = 0; i < 8; ++i) pin.raw_ch[i] = rc_snap.ch[i];
@@ -787,7 +788,8 @@ static void task_control_core1(void* /*arg*/) {
         pin.flags = rc_snap.flags;
         pin.hover_cal_pwm = rc_snap.hover_cal_pwm;
         pin.target_alt_mm = rc_snap.target_alt_mm;
-        pin.link_ok = link_ok;
+        // Silence age (cross-core safe); 0xFFFFFFFF before the first packet -> STAGE2 (disarmed anyway)
+        pin.rc_silence_ms = rc_snap.ever_received ? safe_age_u32(now_ms, rc_snap.last_rx_ms) : 0xFFFFFFFFu;
 
         AttitudeFeedback att_fb{};
         att_fb.roll_deg = board.roll_deg_x10 * 0.1f;
@@ -813,8 +815,11 @@ static void task_control_core1(void* /*arg*/) {
         g_armed_now.store(step_out.armed, std::memory_order_relaxed);
         g_desired_nvs_hover_pwm.store(step_out.nvs_hover_pwm, std::memory_order_relaxed);
 
-        // 3. Transmit CRSF RC frame on Serial1 (or 5-frame DISARM burst then silence on link loss / KILL)
-        const bool active_tx = link_ok && !step_out.kill_latched;
+        const bool link_ok = (step_out.rc_stage == RcLinkStage::OK);
+
+        // 3. Transmit CRSF RC frame on Serial1. STAGE1 RC HOLD keeps sending (held / centred) frames so Betaflight
+        //    does not start its own failsafe; STAGE2 (or never linked) / KILL -> 5-frame DISARM burst, then silence.
+        const bool active_tx = (step_out.rc_stage != RcLinkStage::DISARM) && !step_out.kill_latched;
         if (prev_link_alive && !active_tx) {
             disarm_burst = CFG.disarm_burst_frames;
         }
@@ -873,6 +878,7 @@ static void task_control_core1(void* /*arg*/) {
         if (sen_snap.tof_i2c_400k_fallback)         sflags |= kStatusTofI2c400kFallback;
         if (rc_snap.flags & kRcFlagAltGain1x)       sflags |= kStatusAltGain1x;
         if (step_out.hover_from_nvs)                sflags |= kStatusHoverFromNvs;
+        if (step_out.rc_hold)                       sflags |= kStatusRcHold;
         telem_pkt.status_flags = sflags;
 
         telem_pkt.hover_cal_pwm = static_cast<uint16_t>(std::lround(mode_mgr.altitude_hold().hover_pwm()));
@@ -941,7 +947,7 @@ static void task_control_core1(void* /*arg*/) {
             last_usb_log_ms = now_ms;
             Serial.printf("[M%u|%s] T=%u A=%u E=%u R=%u | V=%.2f alt=%dmm rssi=%d gap=%u/%ums loss=%u(%u) crcErr=%u\n",
                           static_cast<unsigned>(step_out.active_mode),
-                          step_out.armed ? "ARM" : (step_out.kill_latched ? "KILL" : "DIS"),
+                          step_out.rc_hold ? "HOLD" : (step_out.armed ? "ARM" : (step_out.kill_latched ? "KILL" : "DIS")),
                           step_out.crsf_ch[2], step_out.crsf_ch[0], step_out.crsf_ch[1], step_out.crsf_ch[3],
                           board.vbat_cv * 0.01f,
                           static_cast<int>(step_out.computed_height_mm),

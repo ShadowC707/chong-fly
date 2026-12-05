@@ -114,6 +114,12 @@ def test_decode_telem_282b_diag_fields() -> None:
     assert flight_logger.decode_telem(pkt_nvs, 104_200)["hover_cal_src"] == "NVS"
     assert flight_logger.decode_telem(pkt_snd, 104_200)["hover_cal_src"] == "sender"
 
+    # STAGE1 RC HOLD (status bit 13) is exposed as rc_hold and is independent of the other flags
+    assert row["rc_hold"] == 0
+    pkt_hold = _make_v2_packet(status_flags=0x01 | (1 << 13))
+    assert flight_logger.decode_telem(pkt_hold, 104_200)["rc_hold"] == 1
+    assert flight_logger.decode_telem(pkt_hold, 104_200)["armed"] == 1
+
 
 def test_decode_telem_264b_legacy_compat() -> None:
     v2 = _make_v2_packet(seq=10, esp_ts_us=50_000_000)
