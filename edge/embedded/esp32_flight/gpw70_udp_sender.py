@@ -165,6 +165,37 @@ def pack_flight_rc(
     return body + bytes([crc])
 
 
+# Bench-only RC send gaps (--bench-gaps): the sender stops transmitting 0xCF54 for a fixed time so the
+# ESP's two-stage failsafe can be exercised on a stand. Case matters: g = 500 ms, G = 1200 ms.
+BENCH_GAP_KEYS = {"g": 500, "G": 1200}
+BENCH_GAP_EXPECT = {500: "RC HOLD", 1200: "LINK_LOSS_DISARM"}
+
+
+class BenchGap:
+    """One-shot 'do not send RC' window on the monotonic clock. Inactive until start() is called."""
+
+    def __init__(self) -> None:
+        self.until = 0.0
+        self.total_ms = 0
+
+    def start(self, now: float, ms: int) -> bool:
+        """Begin a gap of `ms`; refused (False) while another gap is still running."""
+        if self.active(now):
+            return False
+        self.until = now + ms / 1000.0
+        self.total_ms = int(ms)
+        return True
+
+    def active(self, now: float) -> bool:
+        return now < self.until
+
+    def remaining_ms(self, now: float) -> int:
+        return max(0, int(round((self.until - now) * 1000.0))) if self.active(now) else 0
+
+    def cancel(self) -> None:
+        self.until = 0.0
+
+
 def detect_cells(vbat: float, forced_cells: int) -> int:
     if forced_cells > 0:
         return forced_cells
@@ -233,6 +264,9 @@ def main() -> None:
     parser.add_argument("--rp-deadband", type=float, default=0.04, help="Roll/Pitch stick deadband [0..0.45] (default: 0.04)")
     parser.add_argument("--rp-expo", type=float, default=0.0, help="Extra Roll/Pitch expo in sender (default: 0.0)")
     parser.add_argument("--inspect", action="store_true", help="Inspect gamepad buttons/axes without transmitting UDP")
+    parser.add_argument("--bench-gaps", action="store_true",
+                        help="BENCH ONLY (props off): keys g / G stop sending RC for 500 / 1200 ms to test the ESP RC failsafe "
+                             "(off by default so it cannot be hit by accident in flight)")
     args = parser.parse_args()
 
     js_fd: int | None = None
@@ -279,6 +313,7 @@ def main() -> None:
     last_crit_bell = 0.0
     notice_msg = ""
     notice_until = 0.0
+    bench_gap = BenchGap()
 
     def flash_notice(msg: str, sec: float = 3.0, bell: bool = True) -> None:
         nonlocal notice_msg, notice_until
@@ -354,6 +389,8 @@ def main() -> None:
         f"Gamepad btns: KILL={args.kill_btn}(Back/Select) | M0={args.btn_m0}(Start) M1={args.btn_m1} "
         f"M2={args.btn_m2} M3={args.btn_m3} M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis})"
     )
+    if args.bench_gaps:
+        print("BENCH GAPS  : [g]=no RC for 500 ms (expect RC HOLD) | [G]=no RC for 1200 ms (expect LINK_LOSS_DISARM) -- PROPS OFF ONLY")
     print(f"Stick curves: YAW deadband={args.yaw_deadband:.2f} expo={args.yaw_expo:.2f} | R/P deadband={args.rp_deadband:.2f} expo={args.rp_expo:.2f}")
     if csv_path is not None:
         print(f"CSV Logging : {csv_path} (flush 1 Hz)")
@@ -455,6 +492,15 @@ def main() -> None:
                             send_hover_cal_frames = 0
                             send_clear_hover_frames = 10
                             flash_notice("Cleared HOVER_CAL (RAM + NVS)!", bell=False)
+                    elif args.bench_gaps and ch_in in BENCH_GAP_KEYS:
+                        gap_req_ms = BENCH_GAP_KEYS[ch_in]
+                        if kill_latched:
+                            flash_notice("GAP TEST refused: KILL is latched", bell=False)
+                        elif bench_gap.start(time.monotonic(), gap_req_ms):
+                            flash_notice(f"GAP TEST {gap_req_ms} мс: RC not sent, expect {BENCH_GAP_EXPECT[gap_req_ms]}",
+                                         sec=3.0, bell=False)
+                        else:
+                            flash_notice(f"GAP TEST already running ({bench_gap.total_ms} мс)", bell=False)
                     elif ch_in in ("q", "Q"):
                         kill_latched = True
                         armed = False
@@ -498,11 +544,15 @@ def main() -> None:
                     flags |= RC_FLAG_SET_HOVER
                     send_hover_cal_frames -= 1
 
+            if kill_latched:
+                bench_gap.cancel()  # a KILL must never wait for a bench gap to expire
+            gap_now = time.monotonic()
+            gap_active = bench_gap.active(gap_now)
             target_mm = throttle_axis_to_target_mm(raw_thr_axis)
             channels = [roll, pitch, thr, yaw, aux1, 1900, 1000, 1000]
             client_ts_us = (time.monotonic_ns() // 1000) & 0xFFFFFFFF
 
-            if not args.inspect:
+            if not args.inspect and not gap_active:
                 pkt = pack_flight_rc(seq, client_ts_us, channels, req_mode, flags, hover_cal_pwm, target_mm)
                 try:
                     sock.sendto(pkt, (args.ip, args.port))
@@ -572,6 +622,8 @@ def main() -> None:
                         # empty if no send happened in between. host_epoch_s = wall clock (aligns with ping -D).
                         csv_row["tx_gap_ms"] = "" if tx_gap_max_ms is None else round(tx_gap_max_ms, 3)
                         csv_row["host_epoch_s"] = round(time.time(), 6)
+                        if args.bench_gaps:
+                            csv_row["bench_gap_ms"] = bench_gap.total_ms if bench_gap.active(time.monotonic()) else 0
                         tx_gap_max_ms = None
                         if csv_writer is None:
                             csv_writer = csv.DictWriter(csv_file, fieldnames=list(csv_row.keys()))
@@ -681,6 +733,8 @@ def main() -> None:
                         alerts = ""
 
                     note = f" | \033[1;33m{notice_msg}\033[0m" if now < notice_until else ""
+                    if bench_gap.active(now):
+                        note += f" | \033[1;45m GAP TEST {bench_gap.total_ms} мс (ще {bench_gap.remaining_ms(now)} мс) \033[0m"
                     print(
                         f"\r[{st}] {mode_hud:<20} | T={thr:4d} R={roll:4d} P={pitch:4d} Y={yaw:4d} | "
                         f"{alt_s} {h_s} {bat_s} | {rf_s}{alerts}{note}\033[K",
