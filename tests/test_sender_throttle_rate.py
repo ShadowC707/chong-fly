@@ -7,6 +7,9 @@ UDP socket (optionally answering with 282-byte telemetry). The tests read the th
 """
 from __future__ import annotations
 
+import contextlib
+import errno
+import io
 import os
 import pty
 import socket
@@ -15,7 +18,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections import namedtuple
+import types
+from collections import deque, namedtuple
 from pathlib import Path
 
 import pytest
@@ -127,11 +131,16 @@ def test_sync_target_needs_fresh_telemetry() -> None:
     assert f(_telem(crsf_t=1317, mode_id=4), 0.1) == 1317
 
 
-def test_disarm_edge_ignores_the_senders_own_tx_error_disarm() -> None:
-    e = sender.throttle_disarm_edge
-    assert e(True, False, False)                                                # RT / ESP DISARMED / ARM REJECTED
-    assert not e(True, False, True)                                             # sendto() failed: freeze, not reset
-    assert not e(False, False, False) and not e(True, True, False) and not e(False, True, False)
+def test_rearm_guard_needed() -> None:
+    g = sender.rearm_guard_needed
+    assert sender.TX_OUTAGE_REARM_GUARD_S == 0.8 and sender.ESP_ARM_THR_LIMIT_US == 1050
+    assert g(armed=True, link_ok=False, tx_age_s=0.8, thr_us=1000)               # ESP has disarmed itself and would re-arm
+    assert g(armed=True, link_ok=False, tx_age_s=5.0, thr_us=1049)
+    assert not g(armed=True, link_ok=False, tx_age_s=0.79, thr_us=1000)         # ESP still in RC HOLD, not disarmed yet
+    assert not g(armed=True, link_ok=False, tx_age_s=2.0, thr_us=1050)          # the ESP refuses to arm at >= 1050: in flight
+    assert not g(armed=True, link_ok=False, tx_age_s=2.0, thr_us=1300)          # never fires (and never disarms) in flight
+    assert not g(armed=True, link_ok=True, tx_age_s=2.0, thr_us=1000)           # sends work: no outage
+    assert not g(armed=False, link_ok=False, tx_age_s=2.0, thr_us=1000)         # nothing to hold back
 
 
 def _tick(t: sender.RateThrottle, **kw) -> str | None:
@@ -140,22 +149,24 @@ def _tick(t: sender.RateThrottle, **kw) -> str | None:
     return t.tick(**args)
 
 
-def test_freeze_holds_then_syncs_without_a_jump() -> None:
+def test_freeze_follows_the_esp_and_ignores_stick_and_keys() -> None:
     t = sender.RateThrottle()
     t.target = 1300.0
     assert _tick(t, stick_rate_us_s=300.0) is None and t.value() == 1306        # normal: the stick integrates
-    assert _tick(t, freeze_cause="RC HOLD", stick_rate_us_s=300.0) == "frozen"
-    assert t.frozen and t.value() == 1306                                       # frozen, not reset to 1000
-    for _ in range(50):                                                         # stick and keys are ignored while it lasts
-        assert _tick(t, freeze_cause="RC HOLD", stick_rate_us_s=300.0, sync_us=1100.0) is None
-    assert t.value() == 1306 and not t.step(50, 99.0) and t.value() == 1306
+    assert _tick(t, freeze_cause="RC HOLD", stick_rate_us_s=300.0, sync_us=1290.0) == "frozen"
+    assert t.frozen and t.target == 1290.0                                      # frozen = follows the ESP, not reset to 1000
+    for esp_out in (1280.0, 1270.0, 1260.0, 1250.0):                            # the ESP slides down, the target goes with it
+        assert _tick(t, freeze_cause="RC HOLD", stick_rate_us_s=300.0, sync_us=esp_out) is None
+        assert t.target == esp_out                                              # stick ignored
+    assert not t.step(50, 99.0) and t.target == 1250.0                          # keys ignored
     t.integrate(300.0, 0.02)                                                    # the object itself also refuses a stick while frozen
-    assert t.value() == 1306
-    assert _tick(t, sync_us=1262.0) == "synced"                                 # over: the target takes the ESP's value
-    assert not t.frozen and t.target == 1262.0
-    assert t.step(10, 100.0) and t.value() == 1272                              # and the stick/keys work again
-    assert _tick(t, freeze_cause="TX ERR") == "frozen"
-    assert _tick(t, sync_us=None) == "kept" and t.value() == 1272 and not t.frozen   # no telemetry: keep the frozen value
+    assert t.target == 1250.0
+    assert _tick(t, freeze_cause="RC HOLD", sync_us=None) is None and t.target == 1250.0   # no fresh telemetry: hold the value
+    assert _tick(t, sync_us=1246.0) == "synced"                                 # over: one last sync, then control is back
+    assert not t.frozen and t.target == 1246.0
+    assert t.step(10, 100.0) and t.value() == 1256
+    assert _tick(t, freeze_cause="TX ERR") == "frozen" and t.target == 1256.0   # TX error without telemetry: frozen value
+    assert _tick(t, sync_us=None) == "kept" and t.value() == 1256 and not t.frozen
 
 
 def test_link_loss_event_is_a_one_tick_freeze_and_never_a_reset() -> None:
@@ -164,8 +175,8 @@ def test_link_loss_event_is_a_one_tick_freeze_and_never_a_reset() -> None:
     assert _tick(t, link_loss_event=True, sync_us=1180.0) == "synced"           # short gap, flag never seen
     assert t.target == 1180.0 and not t.frozen                                  # synced, NOT 1000
     assert _tick(t, link_loss_event=True, sync_us=None) == "kept" and t.target == 1180.0
-    assert _tick(t, link_loss_event=True, freeze_cause="RC HOLD", sync_us=1000.0) == "frozen"   # event + flag: stays frozen
-    assert t.frozen and t.target == 1180.0
+    assert _tick(t, link_loss_event=True, freeze_cause="RC HOLD", sync_us=1170.0) == "frozen"   # event + flag: stays frozen
+    assert t.frozen and t.target == 1170.0
 
 
 def test_reset_beats_a_freeze_and_thaws() -> None:
@@ -244,13 +255,25 @@ class FakeEsp:
         self.hover_est = 1310
         self.crsf_override: int | None = None   # e.g. the throttle the ESP slid down to during RC HOLD
         self.mode_id = 3
+        self.armed = False                 # the ESP's own state, armed like flight_modes.hpp: ARM >= 1700 and throttle < 1050
+        self.arm_events = 0                # how many times it armed (a re-arm after a link-loss disarm shows up here)
+        self._last_rx: float | None = None
         self._seq = 0
 
     def reply(self, aux1: int, thr: int) -> bytes:
+        now = time.monotonic()
+        if self._last_rx is not None and now - self._last_rx > 0.8:
+            self.armed = False             # STAGE2: DISARM after 800 ms of silence
+        self._last_rx = now
+        if aux1 < 1700:
+            self.armed = False
+        elif not self.armed and thr < 1050:
+            self.armed = True              # level-triggered: no ARM edge needed
+            self.arm_events += 1
         # without an override the ESP outputs what its M3 expo makes of the sender's throttle (settled slew)
         crsf_t = self.crsf_override if self.crsf_override is not None else int(round(sender.esp_m3_throttle_us(thr)))
         flags = sender.STATUS_LINK_OK
-        if aux1 >= 1500 and not self.report_disarmed:
+        if self.armed and not self.report_disarmed:
             flags |= sender.STATUS_ARMED
         if self.rc_hold:
             flags |= sender.STATUS_RC_HOLD
@@ -486,7 +509,7 @@ def _fwd(thr: float) -> float:
 
 
 @linux_only
-def test_rc_hold_freezes_the_target_and_syncs_to_the_esp_throttle_without_a_jump(tmp_path: Path) -> None:
+def test_rc_hold_follows_the_esp_throttle_so_nothing_jumps_when_rc_returns(tmp_path: Path) -> None:
     esp = FakeEsp()
 
     def hold_starts() -> None:
@@ -499,22 +522,20 @@ def test_rc_hold_freezes_the_target_and_syncs_to_the_esp_throttle_without_a_jump
     timeline = [
         *ARM_SEQ, (0.80, "key", b"W"), (1.00, "key", b"W"),                          # armed at 1100 (ESP outputs ~1086)
         (1.30, "call", hold_starts),
-        (1.50, "key", b"W"),                                                         # keys ...
-        (1.55, "js", js_axis(AX_THR, FULL_UP)), (1.85, "js", js_axis(AX_THR, 0)),    # ... and the stick: both ignored
+        (1.60, "key", b"W"),                                                         # keys ...
+        (1.65, "js", js_axis(AX_THR, FULL_UP)), (1.90, "js", js_axis(AX_THR, 0)),    # ... and the stick: both ignored
         (2.00, "call", hold_ends),
         (2.30, "key", b"W"),                                                         # control is back
     ]
     out = tmp_path / "hud.txt"
     pkts = _run(timeline, 3.0, tmp_path, ["--throttle-rate"], esp=esp, stdout_path=out)
     assert at(pkts, 1.25).thr == 1100 and at(pkts, 1.25).aux1 == 1900
-    frozen = window(pkts, 1.45, 1.95)
-    assert {p.thr for p in frozen} == {1100}, sorted({p.thr for p in frozen})     # frozen at the old value: not 1000, no stick/key
-    assert {p.aux1 for p in frozen} == {1900}                                    # and still armed
-    synced = window(pkts, 2.12, 2.28)
-    assert {p.thr for p in synced} <= {1069, 1070, 1071}                         # = the channel value that yields crsf_t 1060
-    assert all(abs(_fwd(p.thr) - 1060) < 1.5 for p in synced)                    # i.e. the ESP keeps outputting exactly 1060
-    assert max(p.thr for p in window(pkts, 1.3, 2.28)) <= 1100                    # nothing ever jumps ABOVE the frozen value
-    assert at(pkts, 2.55).thr in range(1119, 1122)                               # +50 from the synced value: keys work again
+    follow = window(pkts, 1.45, 2.28)                                            # from the first tick after the hold started ...
+    assert {p.thr for p in follow} <= {1069, 1070, 1071}, sorted({p.thr for p in follow})   # ... right through the end of it:
+    assert all(abs(_fwd(p.thr) - 1060) < 1.5 for p in follow)                    # the wire value is the one that keeps the ESP at 1060
+    assert {p.aux1 for p in follow} == {1900}                                    # and still armed
+    assert max(p.thr for p in window(pkts, 1.3, 2.28)) <= 1100                   # nothing ever above the old value
+    assert at(pkts, 2.55).thr in range(1119, 1122)                               # +50 from the followed value: keys work again
     hud = out.read_bytes().decode("utf-8", "replace")
     assert "THR RATE FROZEN" in hud and sender.render_big_number("1100")[0] in hud
     assert sender.render_big_number("1310")[2] in hud                            # hEst from the telemetry
@@ -591,3 +612,171 @@ def test_without_the_flag_nothing_changes(tmp_path: Path) -> None:
     assert {p.thr for p in window(pkts, 0.15, 0.95)} == {1000}                   # w/W/S do nothing
     assert at(pkts, 1.40).thr == pytest.approx(1500, abs=2)                      # old behaviour: stick position = throttle
     assert "THR RATE" not in out.read_bytes().decode("utf-8", "replace")
+
+
+# --- a TX error (sendto() raising OSError) cannot be provoked with a real socket, so main() runs in-process with a
+# --- fake UDP socket whose sendto() fails on demand, a FIFO gamepad and the FakeEsp answering through the socket ------
+
+def js_button(num: int, value: int) -> bytes:
+    return struct.pack(sender.JS_EVENT_FMT, 0, value, sender.JS_EVENT_BUTTON, num)
+
+
+BTN_M3, BTN_KILL = 3, 10
+
+
+class FakeSock:
+    def __init__(self, esp: FakeEsp) -> None:
+        self.esp = esp
+        self.fail = False
+        self.sent: list[tuple[float, tuple]] = []
+        self.attempts: list[tuple[float, bool]] = []
+        self.rxq: deque[bytes] = deque()
+
+    def setblocking(self, flag: bool) -> None:
+        pass
+
+    def sendto(self, data: bytes, addr: tuple) -> int:
+        now = time.monotonic()
+        self.attempts.append((now, self.fail))
+        if self.fail:
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+        f = sender.FLIGHT_RC_STRUCT.unpack(data)
+        self.sent.append((now, f))
+        self.rxq.append(self.esp.reply(f[7], f[5]))            # the ESP answers only what it received
+        return len(data)
+
+    def recvfrom(self, n: int):
+        if not self.rxq:
+            raise BlockingIOError()
+        return self.rxq.popleft(), ("127.0.0.1", 4210)
+
+    def close(self) -> None:
+        pass
+
+
+InProc = namedtuple("InProc", "pkts fake esp hud t0")
+
+
+def _run_inproc(monkeypatch, tmp_path: Path, timeline, duration: float, esp: FakeEsp | None = None) -> InProc:
+    esp = esp or FakeEsp()
+    fake = FakeSock(esp)
+    fifo = tmp_path / "js0"
+    os.mkfifo(fifo)
+    fifo_w = os.open(fifo, os.O_RDWR)
+    shim = types.SimpleNamespace(socket=lambda *a, **k: fake, AF_INET=socket.AF_INET, SOCK_DGRAM=socket.SOCK_DGRAM)
+    monkeypatch.setattr(sender, "socket", shim)
+    monkeypatch.setattr(sys, "argv", ["gpw70_udp_sender.py", "--js", str(fifo), "--duration", str(duration), "--throttle-rate"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))            # not a tty: no raw-mode keyboard, no termios
+    out, errors = io.StringIO(), []
+
+    def runner() -> None:
+        try:
+            with contextlib.redirect_stdout(out):
+                sender.main()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
+            errors.append(exc)
+
+    th = threading.Thread(target=runner, daemon=True)
+    th.start()
+    try:
+        deadline = time.monotonic() + 10.0
+        while not fake.attempts and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert fake.attempts, "sender never tried to send"
+        t0 = fake.attempts[0][0]
+        for at_s, kind, payload in sorted(timeline, key=lambda x: x[0]):
+            time.sleep(max(0.0, t0 + at_s - time.monotonic()))
+            if kind == "js":
+                os.write(fifo_w, payload)
+            else:
+                payload(fake)                                         # "call": a function of the FakeSock
+        th.join(timeout=duration + 10)
+    finally:
+        os.close(fifo_w)
+    assert not th.is_alive() and not errors, errors
+    pkts = [Pkt(t - t0, f[1], f[5], f[7], f[12]) for t, f in fake.sent]
+    return InProc(pkts, fake, esp, out.getvalue(), t0)
+
+
+def first_after(pkts: list[Pkt], t: float) -> Pkt:
+    return [p for p in pkts if p.t > t][0]
+
+
+def tx_fail(value: bool):
+    return lambda fake: setattr(fake, "fail", value)
+
+
+def inproc_arm_sequence() -> list[tuple[float, str, object]]:
+    """M3 by the gamepad button, centred stick, RT pulse = ARM."""
+    return [(0.10, "js", js_axis(AX_THR, 0)), (0.15, "js", js_button(BTN_M3, 1)), (0.20, "js", js_button(BTN_M3, 0)),
+            *rt_pulse(0.30)]
+
+
+RAISE_TO_1150 = [(0.50, "js", js_axis(AX_THR, FULL_UP)), (1.00, "js", js_axis(AX_THR, 0))]   # +150 us: well above 1050
+
+
+@linux_only
+def test_tx_error_keeps_armed_and_the_throttle_and_the_sender_keeps_trying(monkeypatch, tmp_path: Path) -> None:
+    timeline = [*inproc_arm_sequence(), *RAISE_TO_1150, (1.50, "call", tx_fail(True)), (1.90, "call", tx_fail(False))]
+    run = _run_inproc(monkeypatch, tmp_path, timeline, 2.7)                      # a 0.4 s outage in flight
+    before = at(run.pkts, 1.45)
+    assert before.aux1 == 1900 and 1100 < before.thr < 1200
+    assert len([a for a in run.fake.attempts if a[1]]) >= 15                     # it kept trying, every 20 ms
+    assert not [p for p in run.pkts if 1.51 < p.t < 1.89]                        # and nothing went out in the outage
+    after = [p for p in run.pkts if p.t > 1.9]
+    assert after[0].aux1 == 1900 and {p.aux1 for p in after} == {1900}           # `armed` was NOT cleared by the errors
+    assert all(abs(p.thr - before.thr) <= 2 for p in after), (before.thr, sorted({p.thr for p in after}))   # throttle unchanged
+    assert run.esp.arm_events == 1 and run.esp.armed
+    assert "TX ERR" in run.hud and "ESP DISARMED" not in run.hud and "TX OUTAGE" not in run.hud
+
+
+@linux_only
+def test_long_tx_outage_in_flight_the_esp_disarms_and_the_sender_follows_the_telemetry(monkeypatch, tmp_path: Path) -> None:
+    timeline = [*inproc_arm_sequence(), *RAISE_TO_1150, (1.50, "call", tx_fail(True)), (2.70, "call", tx_fail(False))]
+    run = _run_inproc(monkeypatch, tmp_path, timeline, 3.6)                      # 1.2 s outage: the ESP is in STAGE2
+    first = first_after(run.pkts, 2.7)
+    assert first.aux1 == 1900 and first.thr > 1100                               # in flight the guard stays out of it
+    assert run.esp.arm_events == 1                                               # the ESP (throttle >= 1050) did NOT re-arm
+    later = [p for p in run.pkts if p.t > 3.0]
+    assert later and {p.aux1 for p in later} == {1000} and {p.thr for p in later} == {1000}   # ESP disarmed -> armed False, 1000
+    assert "ESP DISARMED" in run.hud and "TX OUTAGE" not in run.hud
+
+
+@linux_only
+def test_long_tx_outage_on_the_ground_must_not_re_arm_the_esp(monkeypatch, tmp_path: Path) -> None:
+    timeline = [*inproc_arm_sequence(), (1.00, "call", tx_fail(True)), (2.20, "call", tx_fail(False)),
+                *rt_pulse(3.20)]                                                 # armed at idle (throttle 1000) the whole time
+    run = _run_inproc(monkeypatch, tmp_path, timeline, 4.2)
+    assert at(run.pkts, 0.9).aux1 == 1900 and run.esp.arm_events >= 1
+    first = first_after(run.pkts, 2.2)
+    assert first.aux1 == 1000 and first.thr == 1000                              # ARM held low although `armed` is still True
+    assert run.esp.arm_events == 2, run.esp.arm_events                            # initial arm + the pilot's own RT at 3.2 s only
+    quiet = window(run.pkts, 2.4, 3.1)
+    assert {p.aux1 for p in quiet} == {1000}                                     # ESP stays disarmed, sender armed=False
+    assert "TX OUTAGE" in run.hud and "ESP DISARMED" in run.hud
+    assert at(run.pkts, 3.9).aux1 == 1900 and run.esp.armed                      # the guard is lifted: the pilot can arm again
+
+
+@linux_only
+def test_short_tx_outage_on_the_ground_keeps_arm_high(monkeypatch, tmp_path: Path) -> None:
+    timeline = [*inproc_arm_sequence(), (1.00, "call", tx_fail(True)), (1.40, "call", tx_fail(False))]
+    run = _run_inproc(monkeypatch, tmp_path, timeline, 2.4)                      # 0.4 s < 0.8 s: the ESP is still armed (HOLD)
+    after = [p for p in run.pkts if p.t > 1.4]
+    assert {p.aux1 for p in after} == {1900} and run.esp.arm_events == 1 and run.esp.armed
+    assert "TX OUTAGE" not in run.hud
+
+
+@linux_only
+def test_arm_is_still_refused_while_the_link_is_down_and_kill_stays_instant(monkeypatch, tmp_path: Path) -> None:
+    timeline = [
+        (0.10, "js", js_axis(AX_THR, 0)), (0.15, "js", js_button(BTN_M3, 1)), (0.20, "js", js_button(BTN_M3, 0)),
+        (0.30, "call", tx_fail(True)), *rt_pulse(0.60),                          # RT while sendto() fails: refused (old behaviour)
+        (0.90, "js", js_button(BTN_KILL, 1)), (0.95, "js", js_button(BTN_KILL, 0)),   # KILL during the outage
+        (1.10, "call", tx_fail(False)),
+        *rt_pulse(1.70),                                                         # link is back, KILL still latched: no arm either
+    ]
+    run = _run_inproc(monkeypatch, tmp_path, timeline, 2.4)
+    first = first_after(run.pkts, 1.1)
+    assert first.flags & sender.RC_FLAG_KILL and first.thr == 1000 and first.aux1 == 1000   # KILL is the first thing the ESP hears
+    assert {p.aux1 for p in run.pkts} == {1000}                                  # never armed: refused down, KILL latched up
+    assert run.esp.arm_events == 0

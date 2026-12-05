@@ -256,12 +256,6 @@ def sender_thr_for_esp_output(crsf_t_us: float, mode_id: int) -> float:
     return 1000.0 + 1000.0 * (-0.85 + math.sqrt(0.7225 + 0.6 * v)) / 0.3
 
 
-def throttle_disarm_edge(prev_armed: bool, armed: bool, tx_dropped: bool) -> bool:
-    """armed -> disarmed seen by the sender (RT, ESP DISARMED incl. LINK_LOSS_DISARM / tilt, ARM REJECTED). A disarm that
-    the sender itself did because sendto() failed is NOT one: a TX error only freezes the throttle target."""
-    return prev_armed and not armed and not tx_dropped
-
-
 def throttle_rate_freeze_reason(tx_ok: bool, telem: dict | None, telem_age_s: float) -> str | None:
     """LEVEL causes that freeze the target while they last (stick and keys are ignored)."""
     if not tx_ok:
@@ -326,9 +320,12 @@ class RateThrottle:
              link_loss_event: bool, sync_us: float | None) -> str | None:
         """One control tick (main loop, 50 Hz). Returns what happened: "reset" / "frozen" / "synced" / "kept" / None.
         - reset (KILL, disarm, ARM REJECTED) -> 1000 and unfrozen, whatever else is going on;
-        - freeze_cause (RC HOLD, TX ERR: levels) or link_loss_event (one-shot) -> frozen;
-        - while a level cause holds, nothing changes; when none is left the target := sync_us (the throttle the ESP is
-          sending), or the frozen value stays if there is no fresh telemetry; the stick/keys work again;
+        - freeze_cause (RC HOLD, TX ERR: levels) or link_loss_event (one-shot) -> frozen: stick and keys are ignored and
+          the target FOLLOWS the ESP (target := sync_us every tick, the ESP slides its throttle down during RC HOLD), so
+          what goes on the wire is always what the ESP is outputting and nothing jumps when RC returns; without fresh
+          telemetry (sync_us None) the frozen value is simply held;
+        - when no level cause is left the target := sync_us once more and the stick/keys work again (without fresh
+          telemetry the held value stays);
         - otherwise the stick integrates."""
         if reset:
             self.reset()
@@ -339,6 +336,8 @@ class RateThrottle:
             event = "frozen"
         if self.frozen:
             if freeze_cause is not None:
+                if sync_us is not None:
+                    self.target = self._clamp(sync_us)
                 return event
             self.thaw(sync_us)
             return "synced" if sync_us is not None else "kept"
@@ -415,6 +414,20 @@ def detect_cells(vbat: float, forced_cells: int) -> int:
 
 
 TELEM_FRESH_S = 0.5
+
+# The ESP arms on a LEVEL: ARM channel >= 1700 and throttle < 1050 (flight_modes.hpp, "5. ARM state machine"), with no
+# edge needed. After RC has been silent for > rc_disarm_gap_ms (800 ms, flight_pins.hpp) the ESP has disarmed itself
+# (STAGE2), so the first packet after such an outage with ARM high and a low throttle would ARM it again at once.
+TX_OUTAGE_REARM_GUARD_S = 0.8
+ESP_ARM_THR_LIMIT_US = 1050
+
+
+def rearm_guard_needed(armed: bool, link_ok: bool, tx_age_s: float, thr_us: int) -> bool:
+    """True when the packet about to go out would re-arm an ESP that has disarmed itself during a TX outage:
+    the sender still says `armed` (a sendto() failure no longer clears it), the previous send failed, nothing got
+    through for >= 800 ms, and the throttle is low enough for the ESP to accept an ARM. In flight the throttle is
+    above 1050, so the guard never fires there (and can never disarm a flying craft)."""
+    return armed and not link_ok and tx_age_s >= TX_OUTAGE_REARM_GUARD_S and thr_us < ESP_ARM_THR_LIMIT_US
 
 
 def hover_cmd_block_reason(key: str, telem: dict | None, telem_age_s: float) -> str | None:
@@ -533,7 +546,8 @@ def main() -> None:
     thr_prev_armed = False
     thr_last_t: float | None = None
     thr_ll_event = False          # the ESP counted a new RC gap > 200 ms (one-shot, consumed by the next tick)
-    tx_dropped_arm = False        # sendto() failed and the sender cleared `armed` itself (not a disarm for the target)
+    rearm_guard = False           # after a long TX outage: ARM held low until the ESP's telemetry says what state it is in
+    rearm_guard_ok_t: float | None = None   # monotonic time of the first successful send after that outage
     prev_link_loss_total: int | None = None
     hud_prev_rows = 0
 
@@ -770,10 +784,9 @@ def main() -> None:
                 thr_last_t = tnow
                 telem_age = tnow - telem_last_rx
                 # reset to 1000 ONLY on KILL and on armed -> disarmed (RT, ESP DISARMED incl. LINK_LOSS_DISARM / tilt,
-                # ARM REJECTED); a TX error freezes the target instead, even though it also clears `armed`
-                thr_reset = kill_latched or throttle_disarm_edge(thr_prev_armed, armed, tx_dropped_arm)
+                # ARM REJECTED); a TX error freezes the target instead (and no longer touches `armed` at all)
+                thr_reset = kill_latched or (thr_prev_armed and not armed)
                 thr_prev_armed = armed
-                tx_dropped_arm = False
                 thr_event = thr_rate.tick(
                     dt_s=thr_dt,
                     stick_rate_us_s=throttle_stick_to_rate_us_s(raw_thr_axis),
@@ -798,7 +811,12 @@ def main() -> None:
                 pitch = axis_to_us(axes.get(args.axis_pitch, 0), deadband=args.rp_deadband, expo=args.rp_expo, invert=True)
                 thr = thr_rate.value() if thr_rate is not None else throttle_axis_to_us(raw_thr_axis)
                 yaw = axis_to_us(axes.get(args.axis_yaw, 0), deadband=args.yaw_deadband, expo=args.yaw_expo)
-                aux1 = 1900 if armed else 1000
+                tx_age_s = 0.0 if last_tx_ns is None else (time.monotonic_ns() - last_tx_ns) / 1e9
+                if not rearm_guard and rearm_guard_needed(armed, link_ok, tx_age_s, thr):
+                    rearm_guard = True
+                    rearm_guard_ok_t = None
+                    flash_notice(f"TX OUTAGE {tx_age_s:.1f} s: ARM held low until the ESP reports its state (it may have disarmed)!")
+                aux1 = 1900 if (armed and not rearm_guard) else 1000
                 flags = 0
                 if m4_combo_latched and req_mode == 4:
                     flags |= RC_FLAG_M4_COMBO
@@ -831,14 +849,14 @@ def main() -> None:
                         if tx_gap_max_ms is None or gap_ms > tx_gap_max_ms:
                             tx_gap_max_ms = gap_ms
                     last_tx_ns = tx_ns
-                    if not link_ok:
-                        armed = False
+                    if rearm_guard and rearm_guard_ok_t is None:
+                        rearm_guard_ok_t = tx_ns / 1e9
                     link_ok = True
                     seq += 1
                 except OSError:
+                    # `armed` is NOT touched: the sender keeps trying with the same ARM state, the ESP's failsafe acts
+                    # (RC HOLD, DISARM after 800 ms) and the telemetry brings `armed` back in line ("ESP DISARMED")
                     link_ok = False
-                    tx_dropped_arm = armed or tx_dropped_arm
-                    armed = False
 
             # 4. Drain incoming 282-byte FlightTelemUdpPacket (0xCF52) & write CSV rows if --log
             gp_btns_str = "|".join(str(k) for k, v in sorted(buttons.items()) if v == 1)
@@ -877,6 +895,9 @@ def main() -> None:
 
                     esp_was_armed = esp_armed
                     prev_esp_kill = esp_kill
+                    if rearm_guard and rearm_guard_ok_t is not None and rx_mono_us / 1e6 > rearm_guard_ok_t:
+                        rearm_guard = False       # `armed` above already follows what the ESP says
+                        rearm_guard_ok_t = None
 
                     if thr_rate is not None:
                         # every RC gap > 200 ms the ESP counted (also one too short to be seen as RC HOLD) freezes the target for
