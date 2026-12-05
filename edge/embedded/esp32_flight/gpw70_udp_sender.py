@@ -169,18 +169,32 @@ def pack_flight_rc(
 # ESP's two-stage failsafe can be exercised on a stand. Case matters: g = 500 ms, G = 1200 ms.
 BENCH_GAP_KEYS = {"g": 500, "G": 1200}
 BENCH_GAP_EXPECT = {500: "RC HOLD", 1200: "LINK_LOSS_DISARM"}
+# After a gap ends, g/G are ignored for this long. A HELD key auto-repeats; without the lockout a new gap would
+# start in the very iteration where the previous one ended and the gaps would chain into one long silence
+# (the 05.12 stand test reached LINK_LOSS_DISARM that way instead of through G).
+BENCH_GAP_COOLDOWN_S = 1.0
 
 
 class BenchGap:
-    """One-shot 'do not send RC' window on the monotonic clock. Inactive until start() is called."""
+    """One-shot 'do not send RC' window on the monotonic clock. Inactive until start() is called.
+    A new gap is refused while one is running AND for `cooldown_s` after it ended."""
 
-    def __init__(self) -> None:
-        self.until = 0.0
+    def __init__(self, cooldown_s: float = BENCH_GAP_COOLDOWN_S) -> None:
+        self.until = float("-inf")  # "no gap yet": neither active nor in cooldown, whatever the clock value
         self.total_ms = 0
+        self.cooldown_s = cooldown_s
+
+    def refusal(self, now: float) -> str | None:
+        """None if a gap may start now, else 'running' or 'cooldown'."""
+        if self.active(now):
+            return "running"
+        if now < self.until + self.cooldown_s:
+            return "cooldown"
+        return None
 
     def start(self, now: float, ms: int) -> bool:
-        """Begin a gap of `ms`; refused (False) while another gap is still running."""
-        if self.active(now):
+        """Begin a gap of `ms`; refused (False) while another is running or in its cooldown."""
+        if self.refusal(now) is not None:
             return False
         self.until = now + ms / 1000.0
         self.total_ms = int(ms)
@@ -193,7 +207,7 @@ class BenchGap:
         return max(0, int(round((self.until - now) * 1000.0))) if self.active(now) else 0
 
     def cancel(self) -> None:
-        self.until = 0.0
+        self.until = float("-inf")  # also drops the cooldown (it is measured from `until`)
 
 
 def detect_cells(vbat: float, forced_cells: int) -> int:
@@ -499,6 +513,9 @@ def main() -> None:
                         elif bench_gap.start(time.monotonic(), gap_req_ms):
                             flash_notice(f"GAP TEST {gap_req_ms} мс: RC not sent, expect {BENCH_GAP_EXPECT[gap_req_ms]}",
                                          sec=3.0, bell=False)
+                        elif bench_gap.refusal(time.monotonic()) == "cooldown":
+                            flash_notice(f"GAP TEST locked for {BENCH_GAP_COOLDOWN_S:.0f} s after the last gap (key auto-repeat guard)",
+                                         bell=False)
                         else:
                             flash_notice(f"GAP TEST already running ({bench_gap.total_ms} мс)", bell=False)
                     elif ch_in in ("q", "Q"):
