@@ -359,6 +359,10 @@ def main() -> None:
     print()
 
     t_start = time.monotonic()
+    # Sender-side TX interval tracking (monotonic clock): separates sender stalls (laptop
+    # scheduling/CPU) from losses/delays in Wi-Fi when compared with the ESP's `rc_gap_ms`.
+    last_tx_ns: int | None = None
+    tx_gap_max_ms: float | None = None   # max gap between own RC sends since the last CSV row
     try:
         next_tick = time.monotonic()
         last_print = 0.0
@@ -501,6 +505,12 @@ def main() -> None:
                 pkt = pack_flight_rc(seq, client_ts_us, channels, req_mode, flags, hover_cal_pwm, target_mm)
                 try:
                     sock.sendto(pkt, (args.ip, args.port))
+                    tx_ns = time.monotonic_ns()
+                    if last_tx_ns is not None:
+                        gap_ms = (tx_ns - last_tx_ns) / 1e6
+                        if tx_gap_max_ms is None or gap_ms > tx_gap_max_ms:
+                            tx_gap_max_ms = gap_ms
+                    last_tx_ns = tx_ns
                     if not link_ok:
                         armed = False
                     link_ok = True
@@ -557,6 +567,11 @@ def main() -> None:
                         csv_row["gp_rt"] = gp_rt_val
                         csv_row["kill_latched"] = 1 if (kill_latched or esp_kill) else 0
                         csv_row["req_mode"] = req_mode
+                        # Max interval between own RC sends since the previous row (monotonic clock);
+                        # empty if no send happened in between. host_epoch_s = wall clock (aligns with ping -D).
+                        csv_row["tx_gap_ms"] = "" if tx_gap_max_ms is None else round(tx_gap_max_ms, 3)
+                        csv_row["host_epoch_s"] = round(time.time(), 6)
+                        tx_gap_max_ms = None
                         if csv_writer is None:
                             csv_writer = csv.DictWriter(csv_file, fieldnames=list(csv_row.keys()))
                             csv_writer.writeheader()
