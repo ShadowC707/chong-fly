@@ -89,20 +89,101 @@ def test_step_keys_limiter_and_clamp() -> None:
     assert t.step(50, 9.25) and t.value() == 1850
 
 
-def _telem(status_flags: int) -> dict:
-    return {"status_flags": status_flags}
+def _telem(status_flags: int = 0, crsf_t: int = 1000, mode_id: int = 3) -> dict:
+    return {"status_flags": status_flags, "crsf_t": crsf_t, "mode_id": mode_id}
 
 
-def test_forced_reset_reasons() -> None:
-    f = sender.throttle_rate_forced_reason
+def test_freeze_reasons_are_levels_not_resets() -> None:
+    f = sender.throttle_rate_freeze_reason
     S = sender
-    assert f(False, True, None, 99.0) is None                                   # no telemetry: nothing to react to
-    assert f(True, True, _telem(0), 0.0) == "KILL"
-    assert f(True, False, _telem(S.STATUS_RC_HOLD), 0.0) == "KILL"             # KILL wins
-    assert f(False, False, None, 0.0) == "TX ERR"
-    assert f(False, True, _telem(S.STATUS_RC_HOLD | S.STATUS_ARMED), 0.1) == "RC HOLD"
-    assert f(False, True, _telem(S.STATUS_ARMED | S.STATUS_LINK_OK), 0.1) is None
-    assert f(False, True, _telem(S.STATUS_RC_HOLD), S.TELEM_FRESH_S) is None    # stale telemetry is not evidence
+    assert f(True, None, 99.0) is None                                          # no telemetry: nothing to react to
+    assert f(False, None, 0.0) == "TX ERR"
+    assert f(False, _telem(S.STATUS_RC_HOLD), 0.0) == "TX ERR"
+    assert f(True, _telem(S.STATUS_RC_HOLD | S.STATUS_ARMED), 0.1) == "RC HOLD"
+    assert f(True, _telem(S.STATUS_ARMED | S.STATUS_LINK_OK), 0.1) is None
+    assert f(True, _telem(S.STATUS_RC_HOLD), S.TELEM_FRESH_S) is None           # stale telemetry is not evidence
+
+
+def test_esp_m3_expo_matches_the_firmware_and_the_bench_data() -> None:
+    fwd = sender.esp_m3_throttle_us
+    # exact (sender throttle, ESP crsf_t) pairs measured on the 05.12 stand (logs/flight_2026-12-05_220105.csv)
+    for thr, crsf in ((1000, 1000), (1134, 1117), (1155, 1135), (1175, 1153), (1278, 1248), (1351, 1317)):
+        assert fwd(thr) == pytest.approx(crsf, abs=0.5), (thr, fwd(thr))
+    assert fwd(900) == 1000.0 and fwd(2500) == 2000.0                           # clamped like the firmware
+    for c in range(1000, 2001, 7):                                              # the inverse really inverts it
+        assert fwd(sender.sender_thr_for_esp_output(c, 3)) == pytest.approx(c, abs=1e-6)
+    assert sender.sender_thr_for_esp_output(1317, 3) == pytest.approx(1351, abs=0.8)
+    # copying crsf_t as it is would drop the throttle: this is what the inverse prevents
+    assert fwd(1317) < 1317 - 25 and fwd(1463) < 1463 - 30
+    for mode in (1, 2, 4, 5):                                                   # not M3: taken 1:1
+        assert sender.sender_thr_for_esp_output(1234, mode) == 1234
+
+
+def test_sync_target_needs_fresh_telemetry() -> None:
+    f = sender.throttle_rate_sync_target
+    assert f(None, 0.0) is None
+    assert f(_telem(crsf_t=1317), sender.TELEM_FRESH_S) is None                 # stale
+    assert f(_telem(crsf_t=1317), 0.1) == pytest.approx(1351, abs=0.8)
+    assert f(_telem(crsf_t=1317, mode_id=4), 0.1) == 1317
+
+
+def test_disarm_edge_ignores_the_senders_own_tx_error_disarm() -> None:
+    e = sender.throttle_disarm_edge
+    assert e(True, False, False)                                                # RT / ESP DISARMED / ARM REJECTED
+    assert not e(True, False, True)                                             # sendto() failed: freeze, not reset
+    assert not e(False, False, False) and not e(True, True, False) and not e(False, True, False)
+
+
+def _tick(t: sender.RateThrottle, **kw) -> str | None:
+    args = dict(dt_s=0.02, stick_rate_us_s=0.0, reset=False, freeze_cause=None, link_loss_event=False, sync_us=None)
+    args.update(kw)
+    return t.tick(**args)
+
+
+def test_freeze_holds_then_syncs_without_a_jump() -> None:
+    t = sender.RateThrottle()
+    t.target = 1300.0
+    assert _tick(t, stick_rate_us_s=300.0) is None and t.value() == 1306        # normal: the stick integrates
+    assert _tick(t, freeze_cause="RC HOLD", stick_rate_us_s=300.0) == "frozen"
+    assert t.frozen and t.value() == 1306                                       # frozen, not reset to 1000
+    for _ in range(50):                                                         # stick and keys are ignored while it lasts
+        assert _tick(t, freeze_cause="RC HOLD", stick_rate_us_s=300.0, sync_us=1100.0) is None
+    assert t.value() == 1306 and not t.step(50, 99.0) and t.value() == 1306
+    t.integrate(300.0, 0.02)                                                    # the object itself also refuses a stick while frozen
+    assert t.value() == 1306
+    assert _tick(t, sync_us=1262.0) == "synced"                                 # over: the target takes the ESP's value
+    assert not t.frozen and t.target == 1262.0
+    assert t.step(10, 100.0) and t.value() == 1272                              # and the stick/keys work again
+    assert _tick(t, freeze_cause="TX ERR") == "frozen"
+    assert _tick(t, sync_us=None) == "kept" and t.value() == 1272 and not t.frozen   # no telemetry: keep the frozen value
+
+
+def test_link_loss_event_is_a_one_tick_freeze_and_never_a_reset() -> None:
+    t = sender.RateThrottle()
+    t.target = 1200.0
+    assert _tick(t, link_loss_event=True, sync_us=1180.0) == "synced"           # short gap, flag never seen
+    assert t.target == 1180.0 and not t.frozen                                  # synced, NOT 1000
+    assert _tick(t, link_loss_event=True, sync_us=None) == "kept" and t.target == 1180.0
+    assert _tick(t, link_loss_event=True, freeze_cause="RC HOLD", sync_us=1000.0) == "frozen"   # event + flag: stays frozen
+    assert t.frozen and t.target == 1180.0
+
+
+def test_reset_beats_a_freeze_and_thaws() -> None:
+    t = sender.RateThrottle()
+    t.target = 1400.0
+    _tick(t, freeze_cause="RC HOLD")
+    assert t.frozen
+    assert _tick(t, reset=True, freeze_cause="RC HOLD", link_loss_event=True, sync_us=1390.0) == "reset"
+    assert t.value() == 1000 and not t.frozen                                   # KILL / disarm while frozen
+    assert _tick(t, stick_rate_us_s=300.0) is None and t.value() == 1006        # control is back
+
+
+def test_sync_target_is_clamped_to_the_range() -> None:
+    t = sender.RateThrottle()
+    _tick(t, link_loss_event=True, sync_us=1990.0)
+    assert t.value() == 1850
+    _tick(t, link_loss_event=True, sync_us=800.0)
+    assert t.value() == 1000
 
 
 def test_big_digits_and_hud_block() -> None:
@@ -161,9 +242,13 @@ class FakeEsp:
         self.link_loss_total = 0
         self.report_disarmed = False       # ESP refuses / drops ARM although the sender sends aux1 = 1900
         self.hover_est = 1310
+        self.crsf_override: int | None = None   # e.g. the throttle the ESP slid down to during RC HOLD
+        self.mode_id = 3
         self._seq = 0
 
-    def reply(self, aux1: int) -> bytes:
+    def reply(self, aux1: int, thr: int) -> bytes:
+        # without an override the ESP outputs what its M3 expo makes of the sender's throttle (settled slew)
+        crsf_t = self.crsf_override if self.crsf_override is not None else int(round(sender.esp_m3_throttle_us(thr)))
         flags = sender.STATUS_LINK_OK
         if aux1 >= 1500 and not self.report_disarmed:
             flags |= sender.STATUS_ARMED
@@ -172,8 +257,8 @@ class FakeEsp:
         self._seq += 1
         fields = [
             flight_logger.FLIGHT_TELEM_MAGIC, self._seq, 1_000_000, 0, 20000, 0,
-            3, 0, 1, flags, 0, self.hover_est, 25, 500, 4, 5, 12, 15, 45, 0, 0, 0, 0, 0, 2048, 0, 0, 0,
-            1500, 1500, 1000, 1500, 1500, 1500, 1500, 1000, 1900,
+            self.mode_id, 0, 1, flags, 0, self.hover_est, 25, 500, 4, 5, 12, 15, 45, 0, 0, 0, 0, 0, 2048, 0, 0, 0,
+            1500, 1500, crsf_t, 1500, 1500, 1500, 1500, 1000, 1900,
             1000, 1000, 1000, 1000, 0, 0, 0, 0, 0, 0, 0, 0,
             1245, 340, 85, 482, 500, 5, 100, 0, 0, 0, 0, 110, 50, *([1200] * 64),
             self._seq * 20, 7, 1, -48, self.link_loss_total, 0, 20, 21, 24, 0,
@@ -206,7 +291,7 @@ def _run(timeline, duration: float, tmp_path: Path, extra: list[str] | None = No
                 got.append((time.monotonic(), f))
                 if esp is not None:
                     try:
-                        rx.sendto(esp.reply(f[7]), addr)
+                        rx.sendto(esp.reply(f[7], f[5]), addr)
                     except OSError:
                         return
 
@@ -394,39 +479,104 @@ def test_arm_is_refused_while_the_throttle_target_is_above_1000(tmp_path: Path) 
     assert at(pkts, 4.30).aux1 == 1900
 
 
+def _fwd(thr: float) -> float:
+    """The firmware's M3 expo written out again in the test (not imported from the sender)."""
+    r = min(1.0, max(0.0, (thr - 1000.0) / 1000.0))
+    return 1000.0 + 1000.0 * (0.85 * r + 0.15 * r * r)
+
+
 @linux_only
-def test_telemetry_events_reset_the_target(tmp_path: Path) -> None:
+def test_rc_hold_freezes_the_target_and_syncs_to_the_esp_throttle_without_a_jump(tmp_path: Path) -> None:
     esp = FakeEsp()
 
-    def hold(v: bool):
-        return lambda: setattr(esp, "rc_hold", v)
+    def hold_starts() -> None:
+        esp.rc_hold = True
+        esp.crsf_override = 1060          # the ESP slid its output down during the hold
 
-    def loss():
+    def hold_ends() -> None:
+        esp.rc_hold = False
+
+    timeline = [
+        *ARM_SEQ, (0.80, "key", b"W"), (1.00, "key", b"W"),                          # armed at 1100 (ESP outputs ~1086)
+        (1.30, "call", hold_starts),
+        (1.50, "key", b"W"),                                                         # keys ...
+        (1.55, "js", js_axis(AX_THR, FULL_UP)), (1.85, "js", js_axis(AX_THR, 0)),    # ... and the stick: both ignored
+        (2.00, "call", hold_ends),
+        (2.30, "key", b"W"),                                                         # control is back
+    ]
+    out = tmp_path / "hud.txt"
+    pkts = _run(timeline, 3.0, tmp_path, ["--throttle-rate"], esp=esp, stdout_path=out)
+    assert at(pkts, 1.25).thr == 1100 and at(pkts, 1.25).aux1 == 1900
+    frozen = window(pkts, 1.45, 1.95)
+    assert {p.thr for p in frozen} == {1100}, sorted({p.thr for p in frozen})     # frozen at the old value: not 1000, no stick/key
+    assert {p.aux1 for p in frozen} == {1900}                                    # and still armed
+    synced = window(pkts, 2.12, 2.28)
+    assert {p.thr for p in synced} <= {1069, 1070, 1071}                         # = the channel value that yields crsf_t 1060
+    assert all(abs(_fwd(p.thr) - 1060) < 1.5 for p in synced)                    # i.e. the ESP keeps outputting exactly 1060
+    assert max(p.thr for p in window(pkts, 1.3, 2.28)) <= 1100                    # nothing ever jumps ABOVE the frozen value
+    assert at(pkts, 2.55).thr in range(1119, 1122)                               # +50 from the synced value: keys work again
+    hud = out.read_bytes().decode("utf-8", "replace")
+    assert "THR RATE FROZEN" in hud and sender.render_big_number("1100")[0] in hud
+    assert sender.render_big_number("1310")[2] in hud                            # hEst from the telemetry
+
+
+@linux_only
+def test_link_loss_without_a_disarm_does_not_reset_the_target(tmp_path: Path) -> None:
+    esp = FakeEsp()
+
+    def loss(crsf: int | None) -> None:
+        esp.crsf_override = crsf
         esp.link_loss_total += 1
 
     timeline = [
-        *ARM_SEQ, (0.80, "key", b"W"), (1.00, "key", b"W"),                          # armed at 1100
-        (1.30, "call", hold(True)), (1.50, "key", b"W"), (1.80, "call", hold(False)),   # RC HOLD: forced 1000, keys ignored
-        (2.10, "key", b"W"), (2.30, "key", b"W"),                                    # free again: 1050, 1100
-        (2.60, "call", loss),                                                        # ESP counted a link loss: back to 1000
-        (2.90, "key", b"W"),                                                         # 1050
-        (3.20, "call", lambda: setattr(esp, "report_disarmed", True)),               # ESP drops ARM: sender disarms
+        *ARM_SEQ, (0.80, "key", b"W"), (1.00, "key", b"W"),                          # 1100, ESP outputs ~1086
+        (1.30, "call", lambda: loss(None)),                                          # a gap the ESP counted; its output is unchanged
+        (2.00, "call", lambda: loss(1060)),                                          # a gap after which the ESP outputs 1060
+        (2.50, "key", b"W"),
     ]
-    out = tmp_path / "hud.txt"
-    pkts = _run(timeline, 3.9, tmp_path, ["--throttle-rate"], esp=esp, stdout_path=out)
-    assert at(pkts, 1.25).thr == 1100 and at(pkts, 1.25).aux1 == 1900
-    assert {p.thr for p in window(pkts, 1.45, 1.75)} == {1000}                   # level reason: the W at 1.5 s is ignored
-    assert at(pkts, 1.75).aux1 == 1900                                           # still armed (RC HOLD freezes ARM)
-    assert {p.thr for p in window(pkts, 1.90, 2.05)} == {1000}                   # nothing jumps back when RC HOLD ends
-    assert at(pkts, 2.20).thr == 1050 and at(pkts, 2.55).thr == 1100
-    assert at(pkts, 2.75).thr == 1000 and at(pkts, 2.75).aux1 == 1900            # link-loss edge, ARM kept
+    pkts = _run(timeline, 3.0, tmp_path, ["--throttle-rate"], esp=esp)
+    assert {p.aux1 for p in window(pkts, 0.6, 2.9)} == {1900}                    # armed all the time
+    same = window(pkts, 1.40, 1.95)
+    assert all(1098 <= p.thr <= 1101 for p in same), sorted({p.thr for p in same})   # not 1000, no jump
+    after = window(pkts, 2.15, 2.45)
+    assert {p.thr for p in after} <= {1069, 1070, 1071}                          # synced to what the ESP outputs now (1060)
+    assert min(p.thr for p in pkts if p.t > 1.15) >= 1069                         # never anywhere near 1000
+    assert at(pkts, 2.8).thr in range(1119, 1122)                                # keys work after the sync
+
+
+@linux_only
+def test_disarm_from_the_esp_resets_to_1000_even_while_frozen(tmp_path: Path) -> None:
+    esp = FakeEsp()
+
+    def stage2() -> None:                 # STAGE2: the ESP disarms, the HOLD flag goes with it
+        esp.report_disarmed = True
+        esp.rc_hold = False
+
+    timeline = [
+        *ARM_SEQ, (0.80, "key", b"W"),                                               # 1050
+        (1.20, "call", lambda: setattr(esp, "rc_hold", True)),                       # frozen at 1050
+        (1.60, "call", stage2),                                                      # LINK_LOSS_DISARM
+        (2.10, "call", lambda: setattr(esp, "report_disarmed", False)),
+        *rt_pulse(2.40),                                                             # arm again: allowed, the target is 1000
+        (2.80, "key", b"W"),                                                         # and the control is not frozen any more
+    ]
+    pkts = _run(timeline, 3.4, tmp_path, ["--throttle-rate"], esp=esp)
+    assert {p.thr for p in window(pkts, 1.3, 1.55)} == {1050}                    # frozen, not reset
+    gone = window(pkts, 1.80, 2.30)
+    assert {p.thr for p in gone} == {1000} and {p.aux1 for p in gone} == {1000}  # disarm -> 1000
+    assert at(pkts, 2.70).aux1 == 1900 and at(pkts, 2.70).thr == 1000
     assert at(pkts, 3.10).thr == 1050
-    gone = window(pkts, 3.50, 3.85)
-    assert {p.thr for p in gone} == {1000} and {p.aux1 for p in gone} == {1000}  # ESP DISARMED -> disarm edge
-    hud = out.read_bytes().decode("utf-8", "replace")
-    assert "THR RATE" in hud
-    assert sender.render_big_number("1100")[0] in hud                            # big target digits were drawn
-    assert sender.render_big_number("1310")[2] in hud                            # ... and hEst from the telemetry
+
+
+@linux_only
+def test_arm_rejected_resets_the_target(tmp_path: Path) -> None:
+    esp = FakeEsp()
+    esp.report_disarmed = True            # the ESP never reports ARMED
+    timeline = [*ARM_SEQ, (0.52, "key", b"W")]                                       # raised while the ARM request is pending
+    pkts = _run(timeline, 1.8, tmp_path, ["--throttle-rate"], esp=esp)
+    assert at(pkts, 0.6).thr == 1050 and at(pkts, 0.6).aux1 == 1900
+    gone = window(pkts, 0.95, 1.7)
+    assert {p.thr for p in gone} == {1000} and {p.aux1 for p in gone} == {1000}  # ARM REJECTED -> disarmed -> 1000
 
 
 @linux_only
