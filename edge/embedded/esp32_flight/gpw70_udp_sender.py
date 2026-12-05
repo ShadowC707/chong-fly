@@ -19,6 +19,9 @@ Features:
       M4 UNLIMITED : Full 25 deg ANGLE & full rates, no slew (LB=9 + Y=4 combo!)
       M5 AUTO      : Neural R/P/Y stub + AltitudeHold (disabled unless --enable-auto)
   - Gamepad KILL on Back/Select (`--kill-btn 10`) + Keyboard KILL (`SPACE/k/ESC`).
+  - `--throttle-rate`: the throttle stick no longer sets the throttle, it changes it (rate throttle, see
+    RateThrottle): the target holds when the stick is centred. The firmware is unchanged: the ESP gets the
+    same throttle channel.
 """
 
 from __future__ import annotations
@@ -27,7 +30,9 @@ import argparse
 import csv
 import math
 import os
+import re
 import select
+import shutil
 import socket
 import struct
 import sys
@@ -210,6 +215,127 @@ class BenchGap:
         self.until = float("-inf")  # also drops the cooldown (it is measured from `until`)
 
 
+# --- Rate throttle (--throttle-rate) -------------------------------------------------------------------
+# The spring-centred left stick CHANGES the throttle instead of setting it: centre = hold. The ESP still gets
+# an ordinary throttle channel (1000..1850), so the firmware is untouched.
+THR_RATE_MAX_US_S = 300.0       # full stick deflection = +-300 us/s
+THR_RATE_DEADBAND = 0.10        # |stick| <= 10 % -> hold (outside it the rate is rescaled, so it is continuous)
+THR_MIN_US = 1000
+THR_MAX_US = 1850
+THR_STEP_MIN_INTERVAL_S = 0.1   # w/s/W/S: at most one accepted step per 100 ms (shared by all four keys)
+THR_STEP_KEYS = {"w": 10, "s": -10, "W": 50, "S": -50}
+THR_MAX_DT_S = 0.1              # one integration step never covers more than 100 ms (laptop stall != throttle jump)
+
+
+def throttle_stick_to_rate_us_s(raw: int, invert: bool = True) -> float:
+    """Stick Y (-32767..+32767, up = negative on the GPW70) -> throttle rate in us/s, deadband 10 %."""
+    norm = max(-1.0, min(1.0, raw / 32767.0))
+    if invert:
+        norm = -norm
+    if abs(norm) <= THR_RATE_DEADBAND:
+        return 0.0
+    u = math.copysign((abs(norm) - THR_RATE_DEADBAND) / (1.0 - THR_RATE_DEADBAND), norm)
+    return u * THR_RATE_MAX_US_S
+
+
+class RateThrottle:
+    """Target throttle in us, 1000..1850. Kept as a float (small stick deflections accumulate), sent rounded."""
+
+    def __init__(self) -> None:
+        self.target = float(THR_MIN_US)
+        self._last_step_t = float("-inf")
+
+    def value(self) -> int:
+        return int(round(self.target))
+
+    def reset(self) -> None:
+        self.target = float(THR_MIN_US)
+
+    def integrate(self, rate_us_s: float, dt_s: float) -> None:
+        dt = max(0.0, min(dt_s, THR_MAX_DT_S))
+        self.target = max(float(THR_MIN_US), min(float(THR_MAX_US), self.target + rate_us_s * dt))
+
+    def step(self, delta_us: int, now: float) -> bool:
+        """Key step; refused (False) when the previous accepted step is younger than 100 ms."""
+        if now - self._last_step_t < THR_STEP_MIN_INTERVAL_S:
+            return False
+        self._last_step_t = now
+        self.target = max(float(THR_MIN_US), min(float(THR_MAX_US), self.target + delta_us))
+        return True
+
+
+def throttle_rate_forced_reason(kill_latched: bool, tx_ok: bool, telem: dict | None, telem_age_s: float) -> str | None:
+    """LEVEL reasons: while one holds, the target is forced to 1000 and the stick/keys are ignored.
+    (Edge reasons - the armed->disarmed transition and a rise of the ESP link_loss_total - reset once, in main().)"""
+    if kill_latched:
+        return "KILL"
+    if not tx_ok:
+        return "TX ERR"
+    if telem is not None and telem_age_s < TELEM_FRESH_S and (int(telem["status_flags"]) & STATUS_RC_HOLD):
+        return "RC HOLD"
+    return None
+
+
+# 3x5-pixel digits; one pixel = two terminal cells ("██"), so the glyph is 6 cells wide and 5 rows high.
+_BIG_FONT = {
+    "0": ("###", "#.#", "#.#", "#.#", "###"),
+    "1": (".#.", "##.", ".#.", ".#.", "###"),
+    "2": ("###", "..#", "###", "#..", "###"),
+    "3": ("###", "..#", "###", "..#", "###"),
+    "4": ("#.#", "#.#", "###", "..#", "..#"),
+    "5": ("###", "#..", "###", "..#", "###"),
+    "6": ("###", "#..", "###", "#.#", "###"),
+    "7": ("###", "..#", "..#", "..#", "..#"),
+    "8": ("###", "#.#", "###", "#.#", "###"),
+    "9": ("###", "#.#", "###", "..#", "###"),
+    "-": ("...", "...", "###", "...", "..."),
+    " ": ("...", "...", "...", "...", "..."),
+}
+BIG_ROWS = 5
+BIG_DIGIT_CELLS = 6      # 3 pixels x 2 cells
+BIG_GAP_CELLS = 2
+
+
+def render_big_number(text: str) -> list[str]:
+    """`text` (digits, '-', ' ') -> BIG_ROWS equal-width strings."""
+    rows = []
+    for r in range(BIG_ROWS):
+        parts = ["".join("██" if px == "#" else "  " for px in _BIG_FONT[ch][r]) for ch in text]
+        rows.append((" " * BIG_GAP_CELLS).join(parts))
+    return rows
+
+
+def render_throttle_hud(target_us: int, hest_us: int | None, armed: bool) -> list[str]:
+    """Lines of the big-digit block: a label row + BIG_ROWS rows with the target throttle and hEst side by side.
+    hEst is shown as '----' when it is unknown (0 / no fresh telemetry)."""
+    tgt = render_big_number(f"{target_us:4d}")
+    hest = render_big_number(f"{hest_us:4d}" if hest_us else "----")
+    col_t, col_h = "\033[1;32m" if armed else "\033[1;37m", "\033[1;33m"
+    sep = " " * 6
+    head = " THR RATE  газ (ціль), мкс"                       # visible text of the label row
+    pad = " " * max(1, 1 + len(tgt[0]) + len(sep) - len(head))  # so that "hEst" starts above the hEst digits
+    lines = [" \033[1;36mTHR RATE\033[0m  газ (ціль), мкс" + pad + "hEst, мкс"]
+    for a, b in zip(tgt, hest):
+        lines.append(f" {col_t}{a}\033[0m{sep}{col_h}{b}\033[0m")
+    return lines
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def hud_rows(line: str, cols: int) -> int:
+    """Terminal rows a line occupies (wrapping at `cols`, ANSI sequences take no room)."""
+    return max(1, -(-len(_ANSI_RE.sub("", line)) // max(1, cols)))
+
+
+def compose_hud_frame(lines: list[str], prev_rows: int, cols: int) -> tuple[str, int]:
+    """Multi-line HUD frame. Moves up over the previous frame (`prev_rows` rows, cursor sits at the end of its
+    last row), redraws every line and clears whatever is left below. Returns (text, rows of this frame)."""
+    up = f"\033[{prev_rows - 1}A" if prev_rows > 1 else ""
+    body = "\n".join(f"{ln}\033[K" for ln in lines)
+    return f"{up}\r{body}\033[J", sum(hud_rows(ln, cols) for ln in lines)
+
+
 def detect_cells(vbat: float, forced_cells: int) -> int:
     if forced_cells > 0:
         return forced_cells
@@ -281,6 +407,10 @@ def main() -> None:
     parser.add_argument("--bench-gaps", action="store_true",
                         help="BENCH ONLY (props off): keys g / G stop sending RC for 500 / 1200 ms to test the ESP RC failsafe "
                              "(off by default so it cannot be hit by accident in flight)")
+    parser.add_argument("--throttle-rate", action="store_true",
+                        help="RATE throttle: the left stick CHANGES the throttle (+-300 us/s, deadband 10 %%, centre = hold), "
+                             "keys w/s = +-10 us, W/S = +-50 us (<= 1 per 100 ms), range 1000..1850, ARM only at 1000; "
+                             "KILL / disarm / RC HOLD / link loss -> 1000. HUD shows 'THR RATE' + big target/hEst digits")
     args = parser.parse_args()
 
     js_fd: int | None = None
@@ -328,6 +458,12 @@ def main() -> None:
     notice_msg = ""
     notice_until = 0.0
     bench_gap = BenchGap()
+    thr_rate: RateThrottle | None = RateThrottle() if (args.throttle_rate and not args.inspect) else None
+    thr_prev_armed = False
+    thr_last_t: float | None = None
+    thr_last_reason: str | None = None
+    prev_link_loss_total: int | None = None
+    hud_prev_rows = 0
 
     def flash_notice(msg: str, sec: float = 3.0, bell: bool = True) -> None:
         nonlocal notice_msg, notice_until
@@ -368,7 +504,17 @@ def main() -> None:
             if req_mode == 0:
                 flash_notice("ARM BLOCKED in M0:SENSORS (select M3 or M1/M2)!")
                 return
-            if kill_latched or not link_ok or thr_now >= 1050:
+            if kill_latched or not link_ok:
+                return
+            if thr_rate is not None:
+                # rate throttle: ARM only when the throttle target sent to the ESP is exactly 1000
+                if thr_rate.value() != THR_MIN_US:
+                    flash_notice(f"ARM BLOCKED: throttle target {thr_rate.value()} > {THR_MIN_US} (lower with s/S or the stick)!")
+                    return
+                if throttle_stick_to_rate_us_s(axes.get(args.axis_thr, 0)) > 0.0:
+                    flash_notice("ARM BLOCKED: throttle stick is pushed up (it would raise the throttle at once)!")
+                    return
+            elif thr_now >= 1050:
                 return
             telem_fresh = (time.monotonic() - telem_last_rx) < 2.0
             if telem_fresh and telem is not None:
@@ -387,6 +533,8 @@ def main() -> None:
                     return
             armed = True
             arm_req_deadline = time.monotonic() + 0.30
+            if thr_rate is not None:
+                thr_rate.reset()  # the throttle starts from exactly 1000 at ARM
         else:
             armed = False
 
@@ -403,6 +551,10 @@ def main() -> None:
         f"Gamepad btns: KILL={args.kill_btn}(Back/Select) | M0={args.btn_m0}(Start) M1={args.btn_m1} "
         f"M2={args.btn_m2} M3={args.btn_m3} M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis})"
     )
+    if thr_rate is not None:
+        print(f"THR RATE    : left stick = throttle RATE (+-{THR_RATE_MAX_US_S:.0f} us/s, deadband {THR_RATE_DEADBAND * 100:.0f} %, centre holds) | "
+              f"[w/s]=+-10 [W/S]=+-50 us (<=1 per {THR_STEP_MIN_INTERVAL_S * 1000:.0f} ms) | {THR_MIN_US}..{THR_MAX_US} | "
+              f"ARM only at {THR_MIN_US} | KILL/disarm/RC HOLD/link loss -> {THR_MIN_US}")
     if args.bench_gaps:
         print("BENCH GAPS  : [g]=no RC for 500 ms (expect RC HOLD) | [G]=no RC for 1200 ms (expect LINK_LOSS_DISARM) -- PROPS OFF ONLY")
     print(f"Stick curves: YAW deadband={args.yaw_deadband:.2f} expo={args.yaw_expo:.2f} | R/P deadband={args.rp_deadband:.2f} expo={args.rp_expo:.2f}")
@@ -518,6 +670,8 @@ def main() -> None:
                                          bell=False)
                         else:
                             flash_notice(f"GAP TEST already running ({bench_gap.total_ms} мс)", bell=False)
+                    elif thr_rate is not None and ch_in in THR_STEP_KEYS:
+                        thr_rate.step(THR_STEP_KEYS[ch_in], time.monotonic())
                     elif ch_in in ("q", "Q"):
                         kill_latched = True
                         armed = False
@@ -536,7 +690,22 @@ def main() -> None:
                         break
 
             # 3. Compute current gamepad channels & transmit 31-byte FlightRcUdpPacket (0xCF54)
-            raw_thr_axis = axes.get(args.axis_thr, 32767)
+            # rate mode: a throttle axis that has not reported yet means "centre" (rate 0), not "stick down"
+            raw_thr_axis = axes.get(args.axis_thr, 0 if thr_rate is not None else 32767)
+            if thr_rate is not None:
+                tnow = time.monotonic()
+                thr_dt = 0.0 if thr_last_t is None else tnow - thr_last_t
+                thr_last_t = tnow
+                reason = throttle_rate_forced_reason(kill_latched, link_ok, telem, tnow - telem_last_rx)
+                disarm_edge = thr_prev_armed and not armed   # RT toggle, ESP DISARMED, ARM REJECTED, TX error, KILL
+                thr_prev_armed = armed
+                if reason is not None or disarm_edge:
+                    thr_rate.reset()
+                    if reason in ("RC HOLD", "TX ERR") and reason != thr_last_reason:
+                        flash_notice(f"THR RATE: target -> {THR_MIN_US} ({reason})", bell=False)
+                else:
+                    thr_rate.integrate(throttle_stick_to_rate_us_s(raw_thr_axis), thr_dt)
+                thr_last_reason = reason
             if kill_latched:
                 roll, pitch, thr, yaw = 1500, 1500, 1000, 1500
                 aux1 = 1000
@@ -544,7 +713,7 @@ def main() -> None:
             else:
                 roll = axis_to_us(axes.get(args.axis_roll, 0), deadband=args.rp_deadband, expo=args.rp_expo)
                 pitch = axis_to_us(axes.get(args.axis_pitch, 0), deadband=args.rp_deadband, expo=args.rp_expo, invert=True)
-                thr = throttle_axis_to_us(raw_thr_axis)
+                thr = thr_rate.value() if thr_rate is not None else throttle_axis_to_us(raw_thr_axis)
                 yaw = axis_to_us(axes.get(args.axis_yaw, 0), deadband=args.yaw_deadband, expo=args.yaw_expo)
                 aux1 = 1900 if armed else 1000
                 flags = 0
@@ -624,6 +793,15 @@ def main() -> None:
 
                     esp_was_armed = esp_armed
                     prev_esp_kill = esp_kill
+
+                    if thr_rate is not None:
+                        # every RC gap > 200 ms the ESP counted (also one too short to be seen as RC HOLD) -> back to 1000.
+                        # The first packet only sets the baseline; a counter that went DOWN means an ESP reboot.
+                        ll_now = int(parsed.get("link_loss_total", 0))
+                        if prev_link_loss_total is not None and ll_now > prev_link_loss_total:
+                            thr_rate.reset()
+                            flash_notice(f"THR RATE: target -> {THR_MIN_US} (RC link loss, ESP counter {ll_now})", bell=False)
+                        prev_link_loss_total = ll_now
 
                     if csv_file is not None:
                         csv_row = dict(parsed)
@@ -752,12 +930,20 @@ def main() -> None:
                     note = f" | \033[1;33m{notice_msg}\033[0m" if now < notice_until else ""
                     if bench_gap.active(now):
                         note += f" | \033[1;45m GAP TEST {bench_gap.total_ms} мс (ще {bench_gap.remaining_ms(now)} мс) \033[0m"
-                    print(
-                        f"\r[{st}] {mode_hud:<20} | T={thr:4d} R={roll:4d} P={pitch:4d} Y={yaw:4d} | "
-                        f"{alt_s} {h_s} {bat_s} | {rf_s}{alerts}{note}\033[K",
-                        end="",
-                        flush=True,
+                    thr_tag = "\033[1;36mTHR RATE\033[0m " if thr_rate is not None else ""
+                    hud_line = (
+                        f"[{st}] {mode_hud:<20} | {thr_tag}T={thr:4d} R={roll:4d} P={pitch:4d} Y={yaw:4d} | "
+                        f"{alt_s} {h_s} {bat_s} | {rf_s}{alerts}{note}"
                     )
+                    if thr_rate is None:
+                        print(f"\r{hud_line}\033[K", end="", flush=True)
+                    else:
+                        hest_big = int(telem["hover_est_pwm"]) if (telem_fresh and telem is not None) else 0
+                        frame, hud_prev_rows = compose_hud_frame(
+                            [hud_line] + render_throttle_hud(thr, hest_big, armed or (telem_fresh and telem is not None
+                                                                                    and bool(int(telem["status_flags"]) & STATUS_ARMED))),
+                            hud_prev_rows, shutil.get_terminal_size((200, 24)).columns)
+                        print(frame, end="", flush=True)
 
             next_tick += 0.02  # 50 Hz
             sleep_s = next_tick - time.monotonic()
