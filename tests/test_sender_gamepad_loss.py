@@ -178,7 +178,7 @@ RATE_FLIGHT = [*ARM_SEQ,
 def test_rate_mode_gamepad_loss_centres_sticks_slides_throttle_and_keeps_flying(tmp_path: Path) -> None:
     hud = tmp_path / "hud.txt"
     timeline = [*RATE_FLIGHT, (2.00, "js_close", None), (2.60, "key", b"w")]
-    pkts = _run(timeline, 4.6, tmp_path, ["--throttle-rate"], stdout_path=hud)     # _run also asserts exit code 0
+    pkts = _run(timeline, 4.6, tmp_path, ["--throttle-rate"], stdout_path=hud, esp=FakeEsp())     # _run also asserts exit code 0
     before = at(pkts, 1.95)
     assert 1285 <= before.thr <= 1305 and before.aux1 == 1900
     assert before.roll != 1500 and before.pitch != 1500 and before.yaw != 1500      # the deflection was real
@@ -210,7 +210,7 @@ def test_rate_mode_regain_continues_from_the_slid_value_and_init_events_fire_no_
             init_button(BTN_KILL, 1)]                   # Back (KILL) held: must not latch KILL
     timeline = [*RATE_FLIGHT, (2.00, "js_close", None), (3.00, "js_open", None),
                 *[(3.02 + 0.005 * i, "js", f) for i, f in enumerate(init)]]
-    pkts = _run(timeline, 6.0, tmp_path, ["--throttle-rate"])
+    pkts = _run(timeline, 6.0, tmp_path, ["--throttle-rate"], esp=FakeEsp())
     rest = [p for p in pkts if p.t > 2.08]
     assert {p.aux1 for p in rest} == {1900}                                          # no ARM toggle, ever
     assert not any(p.flags & sender.RC_FLAG_KILL for p in pkts)                      # no KILL latch from the INIT replay
@@ -227,7 +227,7 @@ def test_rate_mode_after_the_regain_a_real_rt_edge_still_toggles_arm(tmp_path: P
     timeline = [*RATE_FLIGHT, (2.00, "js_close", None), (3.00, "js_open", None), (3.02, "js", init_axis(AX_RT, 32767)),
                 (4.50, "js", js_axis(AX_RT, -32767)),    # released ...
                 *rt_pulse(4.80)]                         # ... and a real press: toggles (disarm)
-    pkts = _run(timeline, 6.0, tmp_path, ["--throttle-rate"])
+    pkts = _run(timeline, 6.0, tmp_path, ["--throttle-rate"], esp=FakeEsp())
     assert at(pkts, 4.4).aux1 == 1900 and at(pkts, 4.7).aux1 == 1900
     assert at(pkts, 5.5).aux1 == 1000
 
@@ -250,7 +250,7 @@ def test_absolute_mode_gamepad_loss_slides_from_the_last_value_and_regain_drops_
                 (3.22, "js", init_axis(AX_THR, ABS_STICK_UP)), (3.23, "js", init_axis(AX_RT, -32767)),
                 (4.50, "js", js_axis(AX_THR, BOTTOM)),    # stick down ...
                 *rt_pulse(5.00)]                           # ... re-arm works
-    pkts = _run(timeline, 6.2, tmp_path)
+    pkts = _run(timeline, 6.2, tmp_path, esp=FakeEsp())
     before = at(pkts, 1.95)
     assert before.thr == thr_up and before.aux1 == 1900 and before.roll != 1500
     lost = window(pkts, 2.10, 3.10)

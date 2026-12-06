@@ -396,7 +396,7 @@ ARM_SEQ = [(0.10, "js", js_axis(AX_THR, 0)), (0.20, "key", b"3"), *rt_pulse(0.40
 @linux_only
 def test_centre_holds_the_throttle(tmp_path: Path) -> None:
     timeline = [*ARM_SEQ, (0.80, "key", b"W"), (1.00, "key", b"W")]
-    pkts = _run(timeline, 3.0, tmp_path, ["--throttle-rate"])
+    pkts = _run(timeline, 3.0, tmp_path, ["--throttle-rate"], esp=FakeEsp())
     assert at(pkts, 0.7).thr == 1000 and at(pkts, 0.7).aux1 == 1900             # armed, starts from 1000
     hold = window(pkts, 1.15, 2.8)
     assert {p.thr for p in hold} == {1100}, sorted({p.thr for p in hold})     # centre: nothing drifts for 1.6 s
@@ -462,7 +462,7 @@ def test_kill_and_disarm_reset_the_target_to_1000(tmp_path: Path) -> None:
         *rt_pulse(2.40), (2.70, "key", b"W"), (2.90, "key", b"W"),                   # arm again, 1100
         *rt_pulse(3.20),                                                             # RT again = disarm
     ]
-    pkts = _run(timeline, 4.2, tmp_path, ["--throttle-rate"])
+    pkts = _run(timeline, 4.2, tmp_path, ["--throttle-rate"], esp=FakeEsp())
     assert at(pkts, 1.45).thr == 1100 and at(pkts, 1.45).aux1 == 1900
     k = at(pkts, 1.62)
     assert k.thr == 1000 and k.aux1 == 1000 and k.flags & sender.RC_FLAG_KILL
@@ -498,7 +498,7 @@ def test_arm_is_refused_while_the_throttle_target_is_above_1000(tmp_path: Path) 
         (2.90, "js", js_axis(AX_THR, -int(0.1011 * 32767))), *rt_pulse(3.10),        # stick just beyond the deadband: refused
         (3.80, "js", js_axis(AX_THR, 0)), *rt_pulse(4.00),                           # released: accepted
     ]
-    pkts = _run(timeline, 5.0, tmp_path, ["--throttle-rate"])
+    pkts = _run(timeline, 5.0, tmp_path, ["--throttle-rate"], esp=FakeEsp())
     assert at(pkts, 0.55).thr == 1010
     assert {p.aux1 for p in window(pkts, 0.60, 1.35)} == {1000}                  # refused (target > 1000)
     assert at(pkts, 1.95).aux1 == 1900 and at(pkts, 1.95).thr == 1000            # accepted at exactly 1000

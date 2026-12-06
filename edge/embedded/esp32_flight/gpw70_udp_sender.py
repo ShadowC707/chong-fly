@@ -50,6 +50,15 @@ if str(BENCH_DIR) not in sys.path:
 
 from flight_logger import decode_telem  # noqa: E402
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from battery_monitor import (  # noqa: E402
+    BEEP_CONTINUOUS_PERIOD_S, BEEP_WARN_PERIOD_S, DEFAULT_CAPACITY_MAH, DEFAULT_R_MOHM, Beeper, CellLatch,
+    assess_battery,
+)
+
 FLIGHT_RC_MAGIC = 0xCF54
 FLIGHT_RC_STRUCT = struct.Struct("<HHI8HBBHhB")
 assert FLIGHT_RC_STRUCT.size == 31
@@ -106,10 +115,8 @@ JS_EVENT_BUTTON = 0x01
 JS_EVENT_AXIS = 0x02
 JS_EVENT_INIT = 0x80  # joydev replays the CURRENT state of every axis and button with this flag right after open()
 
-VCELL_MAX_DETECT = 4.40
-VCELL_WARN = 3.60
-VCELL_NO_ARM = 3.50
-VCELL_LAND_NOW = 3.30
+ESP_RESET_BEEP_S = 30.0         # an ESP power alarm beeps for this long after the (sender-noticed / BROWNOUT) boot ...
+ESP_RESET_BEEP_PERIOD_S = 1.0   # ... once per second; the red banner stays
 
 
 def axis_to_us(raw: int, deadband: float = 0.04, expo: float = 0.0, invert: bool = False) -> int:
@@ -407,14 +414,6 @@ def compose_hud_frame(lines: list[str], prev_rows: int, cols: int) -> tuple[str,
     return f"{up}\r{body}\033[J", sum(hud_rows(ln, cols) for ln in lines)
 
 
-def detect_cells(vbat: float, forced_cells: int) -> int:
-    if forced_cells > 0:
-        return forced_cells
-    if vbat < 2.0:
-        return 0
-    return max(1, min(6, int(vbat / VCELL_MAX_DETECT) + 1))
-
-
 TELEM_FRESH_S = 0.5
 
 # The ESP arms on a LEVEL: ARM channel >= 1700 and throttle < 1050 (flight_modes.hpp, "5. ARM state machine"), with no
@@ -574,11 +573,22 @@ def main() -> None:
     parser.add_argument("--no-gamepad", action="store_true", help="Run in M0_SENSORS without gamepad (bench telemetry test)")
     parser.add_argument("--ip", default="192.168.4.1", help="ESP32-S3 IP (default: 192.168.4.1)")
     parser.add_argument("--port", type=int, default=4210, help="UDP port (default: 4210)")
-    parser.add_argument("--cells", type=int, default=0, help="Cell count (0 = auto LiHV 4.40V/cell)")
+    parser.add_argument("--cells", type=int, default=3,
+                        help="Cell count (default 3: this drone's pack is always 3S; 0 = auto-detect LiHV 4.40 V/cell, latched, "
+                             "which misreads a deeply discharged pack at start)")
     parser.add_argument("--hover-pwm", type=int, default=0, help="Pre-calibrated hover PWM (1120..1850 -> saved to ESP NVS; 0 = use NVS)")
     parser.add_argument("--clear-hover", action="store_true", help="Clear saved hover_cal_pwm in ESP32 RAM + NVS on startup")
     parser.add_argument("--alt-gain-1x", action="store_true", help="Use full 1.0x AltitudeHold gains (default: safe 0.5x)")
     parser.add_argument("--enable-auto", action="store_true", help="Allow entering M5 AUTO stub")
+    parser.add_argument("--battery-mah", type=int, default=DEFAULT_CAPACITY_MAH,
+                        help="Pack capacity for the consumed-mAh ladder (FC mAh counter): 60%% yellow + beep every 5 s, 70%% "
+                             "LAND + continuous beeping, 80%% arm blocked; 0 = mAh ladder off. Default %(default)s = the EFFECTIVE capacity of this "
+                             "pack (nominal 550; the 06.12 pack collapsed at 464 counted mAh)")
+    parser.add_argument("--battery-r-mohm", type=float, default=DEFAULT_R_MOHM,
+                        help="Pack internal resistance (whole pack, mOhm) for vcell_rest = (V + I*R)/cells. Too HIGH an R "
+                             "delays the voltage alarms, lower is the safe side; 0 = no compensation (default: %(default)s)")
+    parser.add_argument("--no-audio", action="store_true", help="Terminal bell only: do not start paplay/beep")
+    parser.add_argument("--beep-sound", default=None, help="Sound file for paplay (default: a freedesktop alert sound if present)")
 
     parser.add_argument("--log", action="store_true", help="Write every valid 0xCF52 packet + gamepad state to logs/flight_<ts>.csv")
     parser.add_argument("--log-out", default=None, help="Explicit CSV path when --log is enabled")
@@ -595,6 +605,9 @@ def main() -> None:
     parser.add_argument("--btn-m3", type=int, default=3, help="Gamepad button for M3 NORMAL (GPW70 X = 3)")
     parser.add_argument("--btn-m4", type=int, default=4, help="Gamepad button for M4 UNLIMITED (requires holding --btn-combo; GPW70 Y = 4)")
     parser.add_argument("--btn-combo", type=int, default=9, help="Modifier button held for M4 UNLIMITED unlock (GPW70 LB = 9)")
+    parser.add_argument("--btn-hover", type=int, default=-1,
+                        help="Gamepad button = the [h] key (save HOVER_EST, same rules; find the number with --inspect). "
+                             "Default -1 = disabled")
 
     parser.add_argument("--axis-roll", type=int, default=2)
     parser.add_argument("--axis-pitch", type=int, default=3)
@@ -614,6 +627,13 @@ def main() -> None:
                              "KILL / disarm -> 1000; RC HOLD / link loss / TX error FREEZE the target and, when over, "
                              "sync it to the throttle the ESP is sending. HUD: 'THR RATE' + big target/hEst digits")
     args = parser.parse_args()
+
+    if args.btn_hover >= 0:
+        taken = {"--kill-btn": args.kill_btn, "--arm-btn": args.arm_btn, "--btn-m0": args.btn_m0, "--btn-m1": args.btn_m1,
+                 "--btn-m2": args.btn_m2, "--btn-m3": args.btn_m3, "--btn-m4": args.btn_m4, "--btn-combo": args.btn_combo}
+        clash = [name for name, num in taken.items() if num == args.btn_hover]
+        if clash:
+            parser.error(f"--btn-hover {args.btn_hover} is already bound to {', '.join(clash)}: pick a free button (see --inspect)")
 
     gamepad: GamepadLink | None = None
     if not args.no_gamepad:
@@ -656,8 +676,17 @@ def main() -> None:
     esp_was_armed = False
     prev_esp_kill = False
     arm_req_deadline = 0.0
-    last_warn_bell = 0.0
     last_crit_bell = 0.0
+
+    def _bell_out(text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    beeper = Beeper(_bell_out, audio=not args.no_audio, sound=args.beep_sound)
+    cell_latch = CellLatch(args.cells)
+    esp_boot_prev: tuple[int, float] | None = None    # (boot_count, uptime_s) of the previous telemetry frame
+    esp_reboot_t: float | None = None                 # monotonic time the sender noticed the ESP rebooted mid-session
+    esp_reboot_rst = ""                               # its reset reason
     notice_msg = ""
     notice_until = 0.0
     bench_gap = BenchGap()
@@ -682,6 +711,21 @@ def main() -> None:
         if bell:
             sys.stdout.write("\a")
             sys.stdout.flush()
+
+    def request_hover_save() -> None:
+        """The [h] key and the --btn-hover gamepad button: save the firmware's hover estimate as hover_cal_pwm (-> NVS)."""
+        nonlocal hover_cal_pwm, send_clear_hover_frames, send_hover_cal_frames
+        blocked = hover_cmd_block_reason("h", telem, time.monotonic() - telem_last_rx)
+        if blocked:
+            flash_notice(blocked)  # local hover_cal_pwm / frame counters stay untouched
+        elif 1120 <= int(telem["hover_est_pwm"]) <= 1850:
+            hover_cal_pwm = int(telem["hover_est_pwm"])
+            send_clear_hover_frames = 0
+            send_hover_cal_frames = 10
+            flash_notice(f"Saved HOVER_PWM = {hover_cal_pwm} us (sender -> NVS)!", bell=False)
+        else:
+            flash_notice("h REFUSED: no valid HOVER_EST - hold a steady M3 hover for 2 s (armed, 0.25-1.0 m, |vz|<0.08 m/s, "
+                         "throttle within 20 us); the tether must be slack!", sec=5.0)
 
     def request_mode_change(new_mode: int, via_combo: bool = False) -> None:
         nonlocal req_mode, m4_combo_latched, armed
@@ -726,21 +770,22 @@ def main() -> None:
                     return
             elif thr_now >= 1050:
                 return
-            telem_fresh = (time.monotonic() - telem_last_rx) < 2.0
-            if telem_fresh and telem is not None:
-                sflags = int(telem["status_flags"])
-                if sflags & STATUS_KILL:
-                    flash_notice("ARM BLOCKED: ESP KILL latched! Lower thr & press [r].")
-                    return
-                vbat = float(telem["vbat_v"])
-                cells = detect_cells(vbat, args.cells)
-                vcell = (vbat / cells) if cells > 0 else 0.0
-                if cells > 0 and vcell < VCELL_NO_ARM:
-                    flash_notice(f"ARM BLOCKED: {vbat:.2f}V ({vcell:.2f}V/c < {VCELL_NO_ARM:.2f}V)!")
-                    return
-                if req_mode in (1, 2) and not (sflags & STATUS_HOVER_CAL):
-                    flash_notice("ARM BLOCKED: hover_pwm not calibrated! Fly M3 & press [h].")
-                    return
+            # Every arm check below needs the ESP's state: no fresh telemetry (< TELEM_FRESH_S) -> no arming at all
+            if telem is None or (time.monotonic() - telem_last_rx) >= TELEM_FRESH_S:
+                flash_notice("ARM BLOCKED: no telemetry", sec=4.0)
+                return
+            sflags = int(telem["status_flags"])
+            if sflags & STATUS_KILL:
+                flash_notice("ARM BLOCKED: ESP KILL latched! Lower thr & press [r].")
+                return
+            bat = assess_battery(float(telem["vbat_v"]), float(telem.get("amps_a", 0.0)), int(telem.get("mah", 0)),
+                                 cell_latch.update(float(telem["vbat_v"])), args.battery_mah, args.battery_r_mohm)
+            if bat.no_arm:
+                flash_notice(f"ARM BLOCKED: battery {bat.describe()}!", sec=5.0)
+                return
+            if req_mode in (1, 2) and not (sflags & STATUS_HOVER_CAL):
+                flash_notice("ARM BLOCKED: hover_pwm not calibrated! Fly M3 & press [h].")
+                return
             armed = True
             arm_req_deadline = time.monotonic() + 0.30
             if thr_rate is not None:
@@ -759,7 +804,8 @@ def main() -> None:
     print("Laptop keys : [SPACE/k/ESC]=KILL | [r]=reset KILL | [0..5]=mode ('$'=M4 combo) | [h]=save HOVER_EST | [c]=clear HOVER_CAL (h/c only in M3 or disarmed) | [q]=quit")
     print(
         f"Gamepad btns: KILL={args.kill_btn}(Back/Select) | M0={args.btn_m0}(Start) M1={args.btn_m1} "
-        f"M2={args.btn_m2} M3={args.btn_m3} M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis})"
+        f"M2={args.btn_m2} M3={args.btn_m3} M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis}) | "
+        f"HOVER-save={args.btn_hover if args.btn_hover >= 0 else 'off (--btn-hover N)'}"
     )
     if thr_rate is not None:
         print(f"THR RATE    : left stick = throttle RATE (+-{THR_RATE_MAX_US_S:.0f} us/s, deadband {THR_RATE_DEADBAND * 100:.0f} %, centre holds) | "
@@ -824,6 +870,8 @@ def main() -> None:
                                     flash_notice("GAMEPAD KILL LATCHED! (press [r] at min thr to reset)")
                                 elif args.arm_btn >= 0 and num == args.arm_btn:
                                     try_toggle_arm()
+                                elif args.btn_hover >= 0 and num == args.btn_hover:
+                                    request_hover_save()
                                 elif num == args.btn_m0:
                                     request_mode_change(0)
                                 elif num == args.btn_m1:
@@ -866,16 +914,7 @@ def main() -> None:
                     elif ch_in == "4":
                         request_mode_change(4, via_combo=False)
                     elif ch_in in ("h", "H"):
-                        blocked = hover_cmd_block_reason("h", telem, time.monotonic() - telem_last_rx)
-                        if blocked:
-                            flash_notice(blocked)  # local hover_cal_pwm / frame counters stay untouched
-                        elif 1120 <= int(telem["hover_est_pwm"]) <= 1850:
-                            hover_cal_pwm = int(telem["hover_est_pwm"])
-                            send_clear_hover_frames = 0
-                            send_hover_cal_frames = 10
-                            flash_notice(f"Saved HOVER_PWM = {hover_cal_pwm} us (sender -> NVS)!", bell=False)
-                        else:
-                            flash_notice("No valid HOVER_EST yet (hover in M3 with |vz|<0.1 m/s)!")
+                        request_hover_save()
                     elif ch_in in ("c", "C"):
                         blocked = hover_cmd_block_reason("c", telem, time.monotonic() - telem_last_rx)
                         if blocked:
@@ -1024,6 +1063,14 @@ def main() -> None:
                     telem = parsed
                     now_rx = time.monotonic()
                     telem_last_rx = now_rx
+                    boot_now = (int(parsed.get("boot_count", 0)), float(parsed.get("uptime_s", 0.0)))
+                    if esp_boot_prev is not None and (boot_now[0] != esp_boot_prev[0] or boot_now[1] + 1.0 < esp_boot_prev[1]):
+                        # ESP rebooted while the sender was running (supply glitch, brownout, panic, ...): shout, whatever the reason
+                        esp_reboot_t = now_rx
+                        esp_reboot_rst = str(parsed.get("reset_reason", "UNKNOWN"))
+                        beeper.silence("esp_reboot")
+                        flash_notice(f"ESP REBOOTED mid-session (rst={esp_reboot_rst}, boot {esp_boot_prev[0]}->{boot_now[0]})!", sec=8.0)
+                    esp_boot_prev = boot_now
                     sflags_rx = int(parsed["status_flags"])
                     esp_armed = bool(sflags_rx & STATUS_ARMED)
                     esp_kill = bool(sflags_rx & STATUS_KILL)
@@ -1127,9 +1174,13 @@ def main() -> None:
                         sflags = int(telem["status_flags"])
                         esp_armed_now = bool(sflags & STATUS_ARMED)
                         vbat = float(telem["vbat_v"])
-                        cells = detect_cells(vbat, args.cells)
-                        vcell = (vbat / cells) if cells > 0 else 0.0
-                        bat_s = f"{vbat:5.2f}V({vcell:4.2f}V)" if cells > 0 else f"{vbat:4.2f}V"
+                        bat = assess_battery(vbat, float(telem.get("amps_a", 0.0)), int(telem.get("mah", 0)),
+                                             cell_latch.update(vbat), args.battery_mah, args.battery_r_mohm)
+                        bat_s = f"{vbat:5.2f}V({bat.vcell:4.2f}V)" if bat.cells > 0 else f"{vbat:4.2f}V"
+                        if bat.cells > 0 and bat.amps >= 1.0:
+                            bat_s += f"[rest {bat.vcell_rest:4.2f}]"
+                        if bat.mah_pct is not None:
+                            bat_s += f" {bat.mah}mAh={bat.mah_pct:.0f}%"
                         alt_s = f"z={telem['alt_height_m']:4.2f}m"
                         hest = int(telem["hover_est_pwm"])
                         hcal = int(telem["hover_cal_pwm"])
@@ -1151,8 +1202,19 @@ def main() -> None:
                         rf_s = f"loss={loss_str} gap={gap_max}ms(1s:{gap_1s}) RSSI={rssi_s} rst={rst_s} up={up_s}s"
 
                         alerts = ""
-                        if rst_s in ("BROWNOUT", "PANIC", "INT_WDT", "TASK_WDT", "WDT", "PWR_GLITCH", "CPU_LOCKUP"):
+                        # ESP supply alarm. Banner: stays red while the ESP's current boot started with a BROWNOUT, or the
+                        # sender saw the ESP reboot mid-session (any reason: the 06.12 crash was a POWERON, not a BROWNOUT).
+                        # Beeping is bounded (the reset reason is sticky for the whole boot): 1/s for 30 s of ESP uptime after a
+                        # BROWNOUT boot, or for 30 s after the sender noticed the reboot.
+                        reboot_recent = esp_reboot_t is not None and (now - esp_reboot_t) < ESP_RESET_BEEP_S
+                        brownout_boot = rst_s == "BROWNOUT"
+                        if brownout_boot or esp_reboot_t is not None:
+                            what = f"RST:{rst_s}" if brownout_boot else f"ESP REBOOTED mid-session, rst={esp_reboot_rst}"
+                            alerts += f" \033[1;41m [{what}: ESP POWER LOST - check 5V/GND, capacitor, battery!] \033[0m"
+                        elif rst_s in ("PANIC", "INT_WDT", "TASK_WDT", "WDT", "PWR_GLITCH", "CPU_LOCKUP"):
                             alerts += f" \033[1;33m[RST:{rst_s}]\033[0m"
+                        if reboot_recent or (brownout_boot and up_s < ESP_RESET_BEEP_S):
+                            beeper.pulse("esp_reboot", ESP_RESET_BEEP_PERIOD_S, now)
                         if sflags & STATUS_RC_HOLD:
                             alerts += " \033[1;33m!!! RC HOLD: no RC from sender, craft levelled, throttle sliding !!!\033[0m"
                             if now - last_crit_bell >= 0.8:
@@ -1163,19 +1225,19 @@ def main() -> None:
                             if now - last_crit_bell >= 0.8:
                                 last_crit_bell = now
                                 sys.stdout.write("\a")
-                        if cells > 0:
-                            if esp_armed_now and vcell < VCELL_LAND_NOW:
-                                alerts += " \033[1;31m!!! СІДАЙ ЗАРАЗ !!!\033[0m"
-                                if now - last_crit_bell >= 1.0:
-                                    last_crit_bell = now
-                                    sys.stdout.write("\a")
-                            elif vcell < VCELL_NO_ARM:
-                                alerts += " \033[1;31m[NO-ARM <3.5V]\033[0m"
-                            elif vcell < VCELL_WARN:
-                                alerts += " \033[1;33m[LOW BAT]\033[0m"
-                                if now - last_warn_bell >= 5.0:
-                                    last_warn_bell = now
-                                    sys.stdout.write("\a")
+                        # Battery alarms (battery_monitor.py): LAND + continuous beeping only while armed; the warn beep (every 5 s)
+                        # runs on every level that is not LAND-while-armed.
+                        if bat.land and esp_armed_now:
+                            alerts += f" \033[1;31m!!! СІДАЙ ЗАРАЗ: {'; '.join(bat.reasons)} !!!\033[0m"
+                            beeper.pulse("bat", BEEP_CONTINUOUS_PERIOD_S, now)
+                        elif bat.no_arm:
+                            alerts += f" \033[1;31m[NO-ARM: {'; '.join(bat.reasons)}]\033[0m"
+                            beeper.pulse("bat", BEEP_WARN_PERIOD_S, now)
+                        elif bat.warn:
+                            alerts += f" \033[1;33m[LOW BAT: {'; '.join(bat.reasons)}]\033[0m"
+                            beeper.pulse("bat", BEEP_WARN_PERIOD_S, now)
+                        else:
+                            beeper.silence("bat")
                         mode_hud = f"{esp_m}({rsn})"
                     else:
                         mode_hud = f"REQ:{MODE_NAMES.get(req_mode, '?')}(WAIT_TELEM)"
@@ -1231,6 +1293,7 @@ def main() -> None:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
         if gamepad is not None:
             gamepad.close()
+        beeper.close()
         if csv_file is not None:
             csv_file.flush()
             csv_file.close()
