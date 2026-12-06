@@ -495,7 +495,12 @@ int main() {
         assert(o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
         o = r.step(0);  // RC is back; the throttle stick is still mid -> no re-arm
         assert(!o.armed);
-        r.pin.raw_ch[2] = 1000;  // ARM switch is still up: re-arms as soon as the stick is low (no KILL reset needed)
+        r.pin.raw_ch[2] = 1000;  // ARM switch is still up and the stick is low: NO re-arm by level any more (ARM edge, test 21)
+        o = r.step(0);
+        assert(!o.armed && !o.kill_latched);
+        r.pin.raw_ch[4] = 1000;  // ARM switch low, then up again: re-arms (no KILL reset needed)
+        o = r.step(0);
+        r.pin.raw_ch[4] = 1900;
         o = r.step(0);
         assert(o.armed && !o.kill_latched);
 
@@ -783,6 +788,208 @@ int main() {
     }
     std::printf("[PASS] 20. Repeated STAGE1 episodes leave no residue (throttle returns to the pilot's value every time)\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (20/20) ===\n");
+
+    // ======================= ARM edge: after a disarm that was not the pilot's, ARM needs a low -> high edge =======================
+    auto arm_in_m3 = [](Rig& r) {  // M3, ARM high, throttle low -> armed
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        return o;
+    };
+
+    // 21. STAGE2, then RC returns with ARM still HIGH and the throttle low: the craft stays disarmed (no re-arm by
+    //     level) until ARM is seen below 1300 on a healthy-RC tick; only then does ARM >= 1700 arm it again
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        o = r.step(801);  // STAGE2
+        assert(!o.armed && o.reason == ModeReason::LINK_LOSS_DISARM && !o.kill_latched);
+        for (int i = 0; i < 100; ++i) {  // RC is back, ARM high, throttle low: 2 s of ticks, never armed
+            o = r.step(0);
+            assert(!o.armed && o.crsf_ch[4] == 1000 && o.crsf_ch[2] == 1000 && !o.kill_latched);
+        }
+        r.pin.raw_ch[4] = 1500;  // the 1300..1700 dead zone is not "low"
+        for (int i = 0; i < 5; ++i) { o = r.step(0); assert(!o.armed); }
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1300;  // exactly 1300 is not below 1300
+        o = r.step(0);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1299;  // the edge: one low tick
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[2] = 1500;  // edge seen, but the throttle stick is mid: the old throttle rule still holds
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[2] = 1000;
+        o = r.step(0);
+        assert(o.armed && o.reason == ModeReason::USER_REQ);
+
+        Rig q;  // a LOW ARM value that arrives while the RC is NOT healthy (STAGE2, STAGE1 stale) is not the edge
+        arm_in_m3(q);
+        o = q.step(801);
+        assert(!o.armed);
+        q.pin.raw_ch[4] = 1000;
+        o = q.step(900);  // STAGE2 again
+        o = q.step(300);  // STAGE1 (stale values)
+        assert(!o.armed && !o.rc_hold);
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        assert(!o.armed);
+        q.pin.raw_ch[4] = 1000;  // the first low tick on a healthy link
+        o = q.step(0);
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        assert(o.armed);
+    }
+    {   // a low ARM seen while the craft sits in M0 SENSORS is a genuine edge too (it may change mode there)
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        o = r.step(801);
+        assert(!o.armed);
+        r.pin.req_mode = FlightMode::M0_SENSORS;
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed && o.active_mode == FlightMode::M0_SENSORS);
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+    }
+    std::printf("[PASS] 21. STAGE2 then RC back with ARM still high: stays disarmed until ARM < 1300 then >= 1700 (stale lows do not count)\n");
+
+    // 22. A PILOT disarm (ARM switch below 1700) does not need an edge: ARM high again re-arms at once
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed && o.reason == ModeReason::USER_REQ);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && o.crsf_ch[4] == 1900);
+        r.pin.raw_ch[4] = 1500;  // through the dead zone
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed);
+    }
+    std::printf("[PASS] 22. Pilot disarm -> ARM high re-arms immediately (no regression)\n");
+
+    // 23. STAGE1 (RC HOLD) and its return keep the craft armed and need no edge, even with stale ARM values
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        r.pin.raw_ch[2] = 1400;
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        for (uint32_t sil = 220; sil <= 800; sil += 20) {
+            r.pin.raw_ch[4] = (sil > 500) ? 1000 : 1900;  // a stale LOW ARM during the hold must not disarm
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold);
+        }
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && !o.rc_hold && o.crsf_ch[4] == 1900);
+        for (int i = 0; i < 10; ++i) { o = r.step(0); assert(o.armed); }
+    }
+    std::printf("[PASS] 23. STAGE1 hold and return keep the craft armed with no ARM edge needed\n");
+
+    // 24. KILL and >60 deg tilt: still disarm at once, and the ARM edge is enforced after them as well
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        r.pin.flags = kRcFlagKill;
+        o = r.step(0);
+        assert(!o.armed && o.kill_latched && o.reason == ModeReason::KILL_SWITCH);
+        r.pin.flags = 0;
+        for (int i = 0; i < 20; ++i) { o = r.step(0); assert(!o.armed && o.kill_latched); }  // ARM still high
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed && !o.kill_latched);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed);
+
+        Rig q;
+        arm_in_m3(q);
+        q.att = AttitudeFeedback{70.0f, 0.0f, true};
+        o = q.step(0);
+        assert(!o.armed && o.kill_latched && o.reason == ModeReason::TILT_OVER_60_DISARM);
+        q.att = AttitudeFeedback{0.0f, 0.0f, true};
+        for (int i = 0; i < 20; ++i) { o = q.step(0); assert(!o.armed && o.kill_latched); }
+        q.pin.raw_ch[4] = 1000;
+        o = q.step(0);
+        assert(!o.armed && !o.kill_latched);
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        assert(o.armed);
+
+        // KILL during STAGE1: instant as before; STAGE2 later does not change that
+        Rig k;
+        arm_in_m3(k);
+        o = k.step(300);
+        assert(o.armed && o.rc_hold);
+        k.pin.flags = kRcFlagKill;
+        o = k.step(300);
+        assert(!o.armed && o.kill_latched);
+    }
+    std::printf("[PASS] 24. KILL and tilt > 60 deg: instant disarm; ARM must go low before the craft arms again\n");
+
+    // 25. The M1 / M2 arming branch (calibrated hover + valid altimeter) is gated by the same ARM edge
+    for (const FlightMode m : {FlightMode::M1_HOVER, FlightMode::M2_CALM}) {
+        Rig r;
+        r.pin.req_mode = m;
+        r.pin.flags = kRcFlagSetHoverPwm;
+        r.pin.hover_cal_pwm = 1300;
+        ModeStepOutput o = r.step(0);
+        assert(o.active_mode == m);
+        r.pin.flags = 0;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == m);
+        for (int i = 0; i < 30; ++i) o = r.step(0);
+        assert(o.armed);
+        o = r.step(801);  // STAGE2
+        assert(!o.armed && o.reason == ModeReason::LINK_LOSS_DISARM);
+        for (int i = 0; i < 50; ++i) {  // healthy altimeter, calibrated hover, ARM high, throttle low
+            o = r.step(0);
+            assert(!o.armed && o.active_mode == m);
+        }
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == m && o.reason == ModeReason::USER_REQ);
+    }
+    std::printf("[PASS] 25. M1 and M2 arming is gated by the ARM edge after STAGE2 as well\n");
+
+    // 26. Consequence of setting the latch in force_disarm(): before the first RC packet every tick is STAGE2
+    //     (silence = 0xFFFFFFFF), so a fresh boot also needs a low ARM tick; a first packet with ARM high does not arm
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o;
+        for (int i = 0; i < 10; ++i) { o = r.step(0xFFFFFFFFu); assert(!o.armed && o.rc_stage == RcLinkStage::DISARM); }
+        for (int i = 0; i < 10; ++i) { o = r.step(0); assert(!o.armed); }
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed);
+    }
+    std::printf("[PASS] 26. Boot: the first packets with ARM already high do not arm; a low ARM tick is needed first\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (26/26) ===\n");
     return 0;
 }

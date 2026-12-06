@@ -236,6 +236,13 @@ public:
         }
 
         // 5. ARM state machine (M0 SENSORS strictly locks motors & prevents ARM)
+        //    ARM EDGE: after a disarm that was NOT the pilot's (KILL, STAGE2 link loss, tilt > 60 deg: every one of
+        //    them goes through force_disarm(), which sets `arm_edge_required_`) the ARM switch must be seen LOW
+        //    (< 1300) on a healthy-RC tick before it can arm again. Without it a link that comes back with the
+        //    switch still HIGH (and a low throttle) would re-arm the craft by LEVEL on the first packet. Only this
+        //    point clears the latch: the early returns above (KILL latched, STAGE2, tilt) and STAGE1 (stale ARM)
+        //    never do. A pilot disarm (ARM switch < 1700) does not set it, so pilot disarm -> arm stays immediate.
+        if (!rc_hold && in.raw_ch[4] < 1300) arm_edge_required_ = false;
         const bool pilot_wants_arm = (in.raw_ch[4] >= 1700);
         if (rc_hold) {
             // STAGE1: the ARM switch is stale -> neither arm nor disarm here; armed_ stays as it is.
@@ -247,7 +254,7 @@ public:
             alt_hold_.reset();
             m3_slewed_thr_ = 1000.0f;
             m4_resume_slew_ = false;
-        } else if (!armed_) {
+        } else if (!armed_ && !arm_edge_required_) {
             // Rising ARM: require low throttle stick in manual modes, or valid altimeter in M1/M2
             if (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM) {
                 if (alt_hold_.calibrated() && alt_sample.valid && in.raw_ch[2] < 1050) {
@@ -474,6 +481,7 @@ private:
 
     void force_disarm(ModeReason why) {
         armed_ = false;
+        arm_edge_required_ = true;  // KILL / STAGE2 / tilt: ARM must go low (< 1300) before it can arm again
         alt_fail_hold_active_ = false;
         alt_hold_.reset();
         m3_slewed_thr_ = 1000.0f;
@@ -622,6 +630,7 @@ private:
     ModeReason reason_ = ModeReason::BOOT;
 
     bool armed_ = false;
+    bool arm_edge_required_ = false; // set by force_disarm(); cleared by ARM < 1300 on a healthy-RC tick (step 5)
     bool kill_latched_ = false;
     bool hover_from_nvs_ = false;
     bool alt_fail_hold_active_ = false;
