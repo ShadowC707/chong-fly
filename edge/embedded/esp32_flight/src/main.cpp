@@ -961,6 +961,24 @@ static void task_control_core1(void* /*arg*/) {
     }
 }
 
+// Wi-Fi radio settings, re-applied after every mode switch because WiFi.mode() / disconnect(true) / softAP() MAY reset them
+// (not verified which of them does): TX power cap (flight_pins.hpp) and no modem-sleep. Read back for the USB banner.
+static int8_t g_wifi_txp_qdbm = -1;           // what esp_wifi_get_max_tx_power() returned (0.25 dBm units), -1 = unknown
+static int g_wifi_ps = -1;                    // wifi_ps_type_t read back, -1 = unknown
+static esp_err_t g_wifi_power_err = ESP_OK;   // first error of the set calls
+
+static void apply_wifi_power_settings() {
+    WiFi.setSleep(false);
+    esp_err_t e = esp_wifi_set_max_tx_power(CFG.wifi_tx_power_qdbm);
+    if (e != ESP_OK && g_wifi_power_err == ESP_OK) g_wifi_power_err = e;
+    e = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (e != ESP_OK && g_wifi_power_err == ESP_OK) g_wifi_power_err = e;
+    int8_t qdbm = -1;
+    if (esp_wifi_get_max_tx_power(&qdbm) == ESP_OK) g_wifi_txp_qdbm = qdbm;
+    wifi_ps_type_t ps = WIFI_PS_MAX_MODEM;
+    if (esp_wifi_get_ps(&ps) == ESP_OK) g_wifi_ps = static_cast<int>(ps);
+}
+
 void setup() {
     g_boot_reset_reason = static_cast<uint8_t>(esp_reset_reason());
     g_boot_mono_us = esp_timer_get_time();
@@ -992,7 +1010,7 @@ void setup() {
 
     // Bring up Wi-Fi STA (with SoftAP fallback) before starting hard-RT Core 1 loop
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
+    apply_wifi_power_settings();
     WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
     const uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && (safe_age_u32(millis(), t0) < CFG.sta_connect_timeout_ms)) {
@@ -1008,6 +1026,7 @@ void setup() {
         WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS, 6, 0, 2);
         wifi_ip_str = WiFi.softAPIP().toString();
     }
+    apply_wifi_power_settings();  // after the FINAL mode: the mode switch / disconnect(true) above may have reset it
     udp.begin(CFG.udp_rc_port);
 
     if (Serial && Serial.availableForWrite() >= 128) {
@@ -1017,6 +1036,16 @@ void setup() {
                       static_cast<unsigned>(g_boot_count),
                       static_cast<unsigned>(g_boot_reset_reason),
                       static_cast<unsigned>(g_boot_nvs_hover_pwm));
+        // 0.25 dBm units -> "8.50"; a failed read-back (-1) prints "?" instead of a misleading number
+        if (g_wifi_txp_qdbm >= 0) {
+            Serial.printf("wifi: txp=%d.%02d dBm (asked %d.%02d) ps=%d (0 = NONE) err=0x%x\n",
+                          g_wifi_txp_qdbm / 4, (g_wifi_txp_qdbm % 4) * 25,
+                          CFG.wifi_tx_power_qdbm / 4, (CFG.wifi_tx_power_qdbm % 4) * 25, g_wifi_ps,
+                          static_cast<unsigned>(g_wifi_power_err));
+        } else {
+            Serial.printf("wifi: txp=? (asked %d.%02d) ps=%d err=0x%x\n", CFG.wifi_tx_power_qdbm / 4,
+                          (CFG.wifi_tx_power_qdbm % 4) * 25, g_wifi_ps, static_cast<unsigned>(g_wifi_power_err));
+        }
     }
 
     // Core 0: Sensor Hub (prio 5) & UDP Network Pump (prio 10)

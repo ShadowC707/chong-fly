@@ -9,6 +9,7 @@
 
 #include "../include/altitude_hold.hpp"
 #include "../include/flight_modes.hpp"
+#include "../include/hover_estimator.hpp"
 
 using namespace chong_fly::control;
 using namespace chong_fly::protocol;
@@ -25,6 +26,10 @@ struct Rig {
     float t = 10.0f;
     uint32_t seq = 1000;
     bool fresh_lease = false;  // M5: re-issue a valid AUTO lease every tick
+    float vz_mps = 0.0f;       // vertical speed handed to step() (the Kalman vz in main.cpp)
+    float dt_s = 0.02f;        // control period handed to step() and added to t
+    bool sample_valid = true;  // the altitude sample's validity
+    float roll_rad = 0.0f;     // tilt seen by the altitude sample
 
     Rig() { pin.rc_silence_ms = 0; }
 
@@ -40,10 +45,10 @@ struct Rig {
             lease.trpy_pwm[2] = 1440;
             lease.trpy_pwm[3] = 1530;
         }
-        const AltitudeSample smp{slant_m, 0.0f, 0.0f, t, true};
-        const ModeStepOutput o = mgr.step(pin, lease, att, smp, flow, 0.0f, t, 0.02f, seq, now_us);
+        const AltitudeSample smp{slant_m, roll_rad, 0.0f, t, sample_valid};
+        const ModeStepOutput o = mgr.step(pin, lease, att, smp, flow, vz_mps, t, dt_s, seq, now_us);
         ++seq;
-        t += 0.02f;
+        t += dt_s;
         return o;
     }
 };
@@ -990,6 +995,211 @@ int main() {
     }
     std::printf("[PASS] 26. Boot: the first packets with ARM already high do not arm; a low ARM tick is needed first\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (26/26) ===\n");
+
+    // ---- 27-32: HoverEstimator (the sender's `h` key needs a STEADY >= 2 s window) -------------------------------------
+    // 27. The window: nothing before 2 s, the mean of the throttle after it; each criterion breaks the run on its own
+    {
+        HoverEstimator he;
+        auto feed = [&](HoverEstimator& e, int ticks, float h, float cosv, float vz, float thr, bool valid = true, float dt = 0.02f) {
+            for (int i = 0; i < ticks; ++i) e.update(valid, h, cosv, vz, thr, dt);
+        };
+        feed(he, 100, 0.5f, 1.0f, 0.0f, 1500.0f);                 // 99 intervals = 1.98 s
+        assert(he.pwm() == 0 && he.samples() == 0);               // NOT yet: the old EMA published after the very first tick
+        feed(he, 2, 0.5f, 1.0f, 0.0f, 1500.0f);
+        assert(he.pwm() == 1500 && he.samples() == 102);
+        // boundaries: inclusive 0.25 / 1.0 m and 1120 us, strict |vz| < 0.08 and spread < 20
+        HoverEstimator lo;  feed(lo, 120, 0.25f, 1.0f, 0.079f, 1120.0f);  assert(lo.pwm() == 1120);
+        HoverEstimator hi;  feed(hi, 120, 1.0f, 0.85f, -0.079f, 1600.0f); assert(hi.pwm() == 1600);
+        // every violation, applied to every tick, never yields an estimate
+        HoverEstimator a;   feed(a, 300, 0.24f, 1.0f, 0.0f, 1500.0f);         assert(a.pwm() == 0);   // too low (ground effect)
+        HoverEstimator b;   feed(b, 300, 1.01f, 1.0f, 0.0f, 1500.0f);         assert(b.pwm() == 0);   // too high
+        HoverEstimator c;   feed(c, 300, 0.5f, 1.0f, 0.08f, 1500.0f);         assert(c.pwm() == 0);   // |vz| == 0.08 is not < 0.08
+        HoverEstimator d;   feed(d, 300, 0.5f, 1.0f, -0.09f, 1500.0f);        assert(d.pwm() == 0);   // descending
+        HoverEstimator e;   feed(e, 300, 0.5f, 0.84f, 0.0f, 1500.0f);         assert(e.pwm() == 0);   // tilted
+        HoverEstimator f;   feed(f, 300, 0.5f, 1.0f, 0.0f, 1119.0f);          assert(f.pwm() == 0);   // below 1120 us
+        HoverEstimator g;   feed(g, 300, 0.5f, 1.0f, 0.0f, 1500.0f, false);   assert(g.pwm() == 0);   // invalid sample
+        HoverEstimator h;   feed(h, 300, 0.5f, 1.0f, 0.0f, 1500.0f, true, 0.11f); assert(h.pwm() == 0); // loop gap > 100 ms
+        HoverEstimator n;   feed(n, 300, NAN, 1.0f, 0.0f, 1500.0f);           assert(n.pwm() == 0);   // garbage
+        // one bad tick in the middle restarts the 2 s
+        // the run time is the REAL time (dt), not a tick count: 44 ticks of 40 ms = 1.72 s, 52 ticks = 2.04 s
+        HoverEstimator slow;
+        feed(slow, 44, 0.5f, 1.0f, 0.0f, 1500.0f, true, 0.04f);
+        assert(slow.pwm() == 0);
+        feed(slow, 8, 0.5f, 1.0f, 0.0f, 1500.0f, true, 0.04f);
+        assert(slow.pwm() == 1500);
+        HoverEstimator r;
+        feed(r, 90, 0.5f, 1.0f, 0.0f, 1500.0f);
+        r.update(true, 0.5f, 1.0f, 0.2f, 1500.0f, 0.02f);          // a vz spike
+        feed(r, 90, 0.5f, 1.0f, 0.0f, 1500.0f);
+        assert(r.pwm() == 0);                                       // 90 + 90 ticks, but never 100 in a row
+        feed(r, 15, 0.5f, 1.0f, 0.0f, 1500.0f);
+        assert(r.pwm() == 1500);
+    }
+    std::printf("[PASS] 27. HoverEstimator: >= 2 s steady window, every criterion breaks it, bounds inclusive/strict as specified\n");
+
+    // 28. Throttle spread < 20 us over the WHOLE run; a violation restarts the run AT that tick (no mixing of old samples)
+    {
+        auto feed = [](HoverEstimator& e, int ticks, float thr) { for (int i = 0; i < ticks; ++i) e.update(true, 0.5f, 1.0f, 0.0f, thr, 0.02f); };
+        HoverEstimator a;                                           // 1500 / 1519: spread 19 -> valid, mean of the real samples
+        for (int i = 0; i < 120; ++i) a.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1519.0f : 1500.0f, 0.02f);
+        assert(a.pwm() == 1510 || a.pwm() == 1509);
+        HoverEstimator b;                                           // 1500 / 1520: spread 20 -> restarts every other tick, never valid
+        for (int i = 0; i < 600; ++i) b.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1520.0f : 1500.0f, 0.02f);
+        assert(b.pwm() == 0);
+        HoverEstimator c;                                           // 1.5 s at 1500, then a step to 1525: the estimate is 1525 only
+        feed(c, 75, 1500.0f);
+        feed(c, 60, 1525.0f);
+        assert(c.pwm() == 0);                                       // 1.18 s after the step: not valid yet
+        feed(c, 50, 1525.0f);
+        assert(c.pwm() == 1525);                                    // never a blend with the 1500 samples
+        HoverEstimator d;                                           // slow drift: 1 us per 0.1 s -> the spread passes 20 after 2 s
+        for (int i = 0; i < 400; ++i) d.update(true, 0.5f, 1.0f, 0.0f, 1500.0f + 0.2f * static_cast<float>(i), 0.02f);
+        assert(d.pwm() == 0 || d.run_seconds() < 2.2f);             // a run that grows past a 20 us band is cut, not averaged
+    }
+    std::printf("[PASS] 28. HoverEstimator: spread < 20 us over the run; a violation restarts the run at that tick\n");
+
+    // 29. Hold time (our choice, 5 s) after the window broke, refresh by a new window, reset() clears at once
+    {
+        HoverEstimator he;
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 245; ++i) he.update(true, 0.5f, 1.0f, 0.3f, 1500.0f, 0.02f);   // 4.9 s of vz = 0.3
+        assert(he.pwm() == 1500);                                   // still published
+        for (int i = 0; i < 10; ++i) he.update(true, 0.5f, 1.0f, 0.3f, 1500.0f, 0.02f);   // 5.1 s
+        assert(he.pwm() == 0 && he.samples() == 0);
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1480.0f, 0.02f);
+        assert(he.pwm() == 1480);
+        he.reset();
+        assert(he.pwm() == 0 && he.samples() == 0 && he.run_seconds() == 0.0f);
+        // the hold timer also runs while the conditions are fine but the run keeps restarting (throttle jitter >= 20 us)
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 245; ++i) he.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1530.0f : 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);                                   // 4.9 s
+        for (int i = 0; i < 10; ++i) he.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1530.0f : 1500.0f, 0.02f);
+        assert(he.pwm() == 0);                                      // 5.1 s: expired although every tick was otherwise fine
+        // a garbage dt must not freeze the hold timer (NaN would never compare greater than hold_s)
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 300; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, NAN);
+        assert(he.pwm() == 0);
+        he.reset();
+        // a new window completing inside the hold time replaces the old estimate
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        for (int i = 0; i < 100; ++i) he.update(true, 0.5f, 1.0f, 0.3f, 1500.0f, 0.02f);  // 2 s of drift: held
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1540.0f, 0.02f);
+        assert(he.pwm() == 1540);
+    }
+    std::printf("[PASS] 29. HoverEstimator: 5 s hold after the window, replaced by a new window, reset() clears at once\n");
+
+    // 30. Through the mode manager: M3, armed, 0.50 m. The estimate is the post-expo throttle command (stick 1500 -> 1462.5)
+    {
+        Rig r;
+        arm_in_m3(r);
+        r.pin.raw_ch[2] = 1500;
+        ModeStepOutput o;
+        int settled = -1, first_valid = -1;                    // tick numbers: the throttle reaches 1462.5 / the estimate appears
+        for (int i = 0; i < 200; ++i) {
+            o = r.step(0);
+            if (settled < 0 && o.crsf_ch[2] >= 1462) settled = i;
+            if (first_valid < 0 && o.hover_est_pwm != 0) first_valid = i;
+            if (settled < 0) assert(o.hover_est_pwm == 0);      // while the throttle slews (24 us/tick) no run can complete
+        }
+        assert(settled >= 15 && settled <= 25);                 // 462.5 us at 1200 us/s
+        assert(first_valid - settled >= 99 && first_valid - settled <= 102);   // 2.0 s of 20 ms ticks after it settled
+        assert((o.hover_est_pwm == 1462 || o.hover_est_pwm == 1463) && o.hover_est_samples > 100);  // the post-expo command 1462.5 (float mean: +-1 us)
+        // changing the stick by 15 us keeps the spread under 20 us: the run goes on; by 40 us it restarts
+        r.pin.raw_ch[2] = 1515;
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        assert(o.hover_est_pwm != 0);
+    }
+    std::printf("[PASS] 30. M3 armed: the estimate appears ~2 s after the throttle settles and equals the post-expo command\n");
+
+    // 31. The estimate is cleared at once by every non-M3-armed tick: disarm, RC HOLD, KILL, tilt cut-off, leaving M3
+    {
+        auto settle = [&](Rig& r) {
+            arm_in_m3(r);
+            r.pin.raw_ch[2] = 1500;
+            ModeStepOutput o;
+            for (int i = 0; i < 160; ++i) o = r.step(0);
+            assert(o.hover_est_pwm != 0);
+        };
+        {   Rig r; settle(r);                                   // pilot disarm
+            r.pin.raw_ch[4] = 1000;
+            ModeStepOutput o = r.step(0);
+            assert(!o.armed && o.hover_est_pwm == 0 && o.hover_est_samples == 0);
+            r.pin.raw_ch[4] = 1900; r.pin.raw_ch[2] = 1000; o = r.step(0); o = r.step(0); assert(o.armed && o.hover_est_pwm == 0); }
+        {   Rig r; settle(r);                                   // RC HOLD (STAGE1): cleared; 2 s needed again afterwards
+            ModeStepOutput o = r.step(300);
+            assert(o.armed && o.rc_hold && o.hover_est_pwm == 0);
+            o = r.step(0);
+            for (int i = 0; i < 90; ++i) o = r.step(0);
+            assert(o.hover_est_pwm == 0);
+            for (int i = 0; i < 20; ++i) o = r.step(0);
+            assert(o.hover_est_pwm != 0); }
+        {   Rig r; settle(r);                                   // KILL
+            r.pin.flags = kRcFlagKill;
+            ModeStepOutput o = r.step(0);
+            assert(!o.armed && o.kill_latched && o.hover_est_pwm == 0 && o.hover_est_samples == 0); }
+        {   Rig r; settle(r);                                   // STAGE2
+            ModeStepOutput o = r.step(900);
+            assert(!o.armed && o.hover_est_pwm == 0); }
+        {   Rig r; settle(r);                                   // tilt > 60 deg (the attitude feedback drives the cut-off)
+            r.att = AttitudeFeedback{70.0f, 0.0f, true};
+            ModeStepOutput o = r.step(0);
+            assert(!o.armed && o.hover_est_pwm == 0); }
+        {   Rig r; settle(r);                                   // armed in another mode: M4 (more permissive) -> no estimate
+            r.pin.req_mode = FlightMode::M4_UNLIMITED;
+            r.pin.flags = kRcFlagM4UnlockCombo;
+            ModeStepOutput o;
+            for (int i = 0; i < 5; ++i) o = r.step(0);
+            assert(o.armed && o.active_mode == FlightMode::M4_UNLIMITED && o.hover_est_pwm == 0); }
+    }
+    std::printf("[PASS] 31. The estimate is cleared at once on disarm / RC HOLD / KILL / STAGE2 / tilt / leaving M3\n");
+
+    // 32. Through the mode manager: height, vz, invalid sample and tilt each keep the estimate from ever appearing
+    {
+        struct Case { const char* name; float slant; float vz; bool valid; float roll; float dt; };
+        const Case cases[] = {
+            {"too low (0.218 m)", 0.200f, 0.0f, true, 0.0f, 0.02f},
+            {"too high (1.218 m)", 1.200f, 0.0f, true, 0.0f, 0.02f},
+            {"climbing 0.20 m/s", 0.482f, 0.20f, true, 0.0f, 0.02f},
+            {"vz 0.09 m/s", 0.482f, 0.09f, true, 0.0f, 0.02f},
+            {"invalid altitude sample", 0.482f, 0.0f, false, 0.0f, 0.02f},
+            {"tilted 40 deg", 0.482f, 0.0f, true, 0.70f, 0.02f},
+            {"control loop stalled (dt 0.12 s)", 0.482f, 0.0f, true, 0.0f, 0.12f},
+        };
+        for (const Case& c : cases) {
+            Rig r;
+            arm_in_m3(r);
+            r.pin.raw_ch[2] = 1500;
+            r.slant_m = c.slant; r.vz_mps = c.vz; r.sample_valid = c.valid; r.roll_rad = c.roll; r.dt_s = c.dt;
+            ModeStepOutput o;
+            for (int i = 0; i < 400; ++i) { o = r.step(0); assert(o.armed && o.active_mode == FlightMode::M3_NORMAL); assert(o.hover_est_pwm == 0); }
+            std::printf("    (%s: no estimate in 8 s, as required)\n", c.name);
+        }
+        // the same flight with 0.079 m/s is accepted
+        Rig ok;
+        arm_in_m3(ok);
+        ok.pin.raw_ch[2] = 1500;
+        ok.vz_mps = 0.079f;
+        ModeStepOutput o;
+        for (int i = 0; i < 200; ++i) o = ok.step(0);
+        assert(o.armed && o.hover_est_pwm != 0);
+    }
+    std::printf("[PASS] 32. Height 0.25-1.0 m, |vz| < 0.08, a valid sample and tilt are all required\n");
+
+    // 33. Wi-Fi TX power cap in flight_pins.hpp: IDF units (0.25 dBm, [8, 84]) and inside the requested 8.5..11 dBm
+    {
+        const int q = chong_fly::config::kDefaultFlightConfig.wifi_tx_power_qdbm;
+        assert(q >= 8 && q <= 84);
+        assert(q >= 34 && q <= 44);                             // 8.5 dBm = 34, 11 dBm = 44
+        // esp_wifi.h: [34,43] -> an actual 34 (8.5 dBm); the cap must be a value the IDF reports back unchanged
+        assert(q == 34);
+    }
+    std::printf("[PASS] 33. wifi_tx_power_qdbm = 34 (8.5 dBm), within IDF range and the requested 8.5-11 dBm\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (33/33) ===\n");
     return 0;
 }

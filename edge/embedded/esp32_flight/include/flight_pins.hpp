@@ -39,6 +39,13 @@ struct FlightHardwareConfig {
     uint32_t sta_connect_timeout_ms = 8000;
     uint16_t udp_rc_port = 4210;
     uint16_t udp_logger_port = 4211;  // Secondary port on laptop for flight_logger.py
+    // Wi-Fi TX power cap for esp_wifi_set_max_tx_power(), in 0.25 dBm units (IDF range [8, 84]; the value is rounded DOWN to a
+    // supported level, 34 -> 8.5 dBm). The default was 19.5-20 dBm. Why lower: the laptop sits metres away (RSSI -20..-30 dBm), the
+    // ESP's TX peak is the largest single item in its current budget per the datasheet (v2.2: 283-340 mA at 18-21 dBm; not
+    // measured on this board) and the ESP browned out / reset in flight (cause not proven). Only the ESP -> laptop direction changes (telemetry and the ACKs of the RC packets);
+    // laptop -> ESP is unaffected, but re-run the 5-min link test (tools/bench/plot_link.py) after changing it.
+    // No modem-sleep: the radio is never put to sleep (WiFi.setSleep(false) + esp_wifi_set_ps(WIFI_PS_NONE) in main.cpp).
+    int8_t wifi_tx_power_qdbm = 34;
 
     // Control loop & failsafe timing
     uint32_t control_period_ms = 20;  // 50 Hz deterministic control & CRSF loop
@@ -88,6 +95,9 @@ struct FlightHardwareConfig {
 };
 
 constexpr FlightHardwareConfig kDefaultFlightConfig{};
+
+static_assert(kDefaultFlightConfig.wifi_tx_power_qdbm >= 8 && kDefaultFlightConfig.wifi_tx_power_qdbm <= 84,
+              "esp_wifi_set_max_tx_power(): 0.25 dBm units, valid range [8, 84]");
 
 static_assert(kDefaultFlightConfig.rc_hold_gap_ms > 0 &&
                   kDefaultFlightConfig.rc_hold_gap_ms < kDefaultFlightConfig.rc_disarm_gap_ms,

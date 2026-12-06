@@ -13,6 +13,7 @@
 #include "altitude_hold.hpp"
 #include "flight_pins.hpp"
 #include "flight_protocol.hpp"
+#include "hover_estimator.hpp"
 #include "sensor_filters.hpp"
 
 namespace chong_fly {
@@ -365,6 +366,7 @@ public:
             }
         }
 
+        bool hover_est_ran = false;  // set only on an armed M3 tick outside RC HOLD; any other tick clears the estimate
         if (rc_hold) {
             // STAGE1 outputs were produced above
         } else if (armed_ && active_mode_ == FlightMode::M3_NORMAL) {
@@ -383,19 +385,13 @@ public:
             // Sender applies yaw deadband + expo; pass yaw linearly to avoid double-expo
             out_yaw   = static_cast<uint16_t>(std::lround(1500.0f + 500.0f * u_yaw));
 
-            // Live hover_pwm calibration estimator in M3 when |vz| < 0.10 m/s above ground effect
+            // Hover_pwm estimate for the sender's `h` key: ONLY a steady >= 2 s window (HoverEstimator: |vz| < 0.08 m/s,
+            // height 0.25..1.0 m, throttle spread < 20 us, armed, M3, no RC HOLD); 0 = no valid estimate.
             const float cos_tilt = std::cos(alt_sample.roll_rad) * std::cos(alt_sample.pitch_rad);
             const float h_now = (alt_sample.slant_range_m + 0.018f) * cos_tilt;
             computed_height_m_ = alt_sample.valid ? h_now : 0.0f;
-            if (alt_sample.valid && h_now >= 0.20f && cos_tilt >= 0.85f &&
-                std::abs(alt_kalman_vz_mps) < 0.10f && m3_slewed_thr_ >= 1120.0f) {
-                if (hover_est_samples_ == 0) {
-                    hover_est_f_ = m3_slewed_thr_;
-                } else {
-                    hover_est_f_ += 0.04f * (m3_slewed_thr_ - hover_est_f_);
-                }
-                if (hover_est_samples_ < 65535) ++hover_est_samples_;
-            }
+            hover_est_.update(alt_sample.valid, h_now, cos_tilt, alt_kalman_vz_mps, m3_slewed_thr_, dt_s);
+            hover_est_ran = true;
         } else if (armed_ && active_mode_ == FlightMode::M4_UNLIMITED) {
             out_roll  = in.raw_ch[0];
             out_pitch = in.raw_ch[1];
@@ -433,6 +429,8 @@ public:
             }
         }
 
+        if (!hover_est_ran) hover_est_.reset();
+
         if (!armed_) {
             const float cos_t = std::cos(alt_sample.roll_rad) * std::cos(alt_sample.pitch_rad);
             computed_height_m_ = alt_sample.valid ? ((alt_sample.slant_range_m + 0.018f) * cos_t) : 0.0f;
@@ -458,8 +456,8 @@ public:
         out.rc_hold = rc_hold && armed_;
         out.target_height_mm = tgt_mm;
         out.computed_height_mm = static_cast<int16_t>(std::lround(computed_height_m_ * 1000.0f));
-        out.hover_est_pwm = (hover_est_samples_ > 0) ? static_cast<uint16_t>(std::lround(hover_est_f_)) : 0;
-        out.hover_est_samples = hover_est_samples_;
+        out.hover_est_pwm = hover_est_.pwm();
+        out.hover_est_samples = hover_est_.samples();
         out.hover_from_nvs = alt_hold_.calibrated() && hover_from_nvs_;
         out.nvs_hover_pwm = alt_hold_.calibrated()
                                 ? static_cast<uint16_t>(std::lround(alt_hold_.hover_pwm()))
@@ -487,6 +485,7 @@ private:
         m3_slewed_thr_ = 1000.0f;
         rc_hold_active_ = false;
         m4_resume_slew_ = false;
+        hover_est_.reset();
         reason_ = why;
     }
 
@@ -509,8 +508,8 @@ private:
         out.alt_fail_manual_latch = alt_fail_manual_latch_;
         out.rc_stage = rc_stage_;
         out.rc_hold = false;
-        out.hover_est_pwm = (hover_est_samples_ > 0) ? static_cast<uint16_t>(std::lround(hover_est_f_)) : 0;
-        out.hover_est_samples = hover_est_samples_;
+        out.hover_est_pwm = 0;      // disarmed: no hover estimate (the estimator is reset on every non-M3-armed tick)
+        out.hover_est_samples = 0;
         out.hover_from_nvs = alt_hold_.calibrated() && hover_from_nvs_;
         out.nvs_hover_pwm = alt_hold_.calibrated()
                                 ? static_cast<uint16_t>(std::lround(alt_hold_.hover_pwm()))
@@ -648,8 +647,7 @@ private:
     float prev_vx_ = 0.0f;
     float prev_vy_ = 0.0f;
 
-    float hover_est_f_ = 0.0f;
-    uint16_t hover_est_samples_ = 0;
+    HoverEstimator hover_est_;
 };
 
 } // namespace control
