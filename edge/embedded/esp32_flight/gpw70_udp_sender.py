@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import math
 import os
 import re
@@ -103,6 +104,7 @@ JS_EVENT_FMT = "IhBB"
 JS_EVENT_SIZE = struct.calcsize(JS_EVENT_FMT)
 JS_EVENT_BUTTON = 0x01
 JS_EVENT_AXIS = 0x02
+JS_EVENT_INIT = 0x80  # joydev replays the CURRENT state of every axis and button with this flag right after open()
 
 VCELL_MAX_DETECT = 4.40
 VCELL_WARN = 3.60
@@ -430,6 +432,122 @@ def rearm_guard_needed(armed: bool, link_ok: bool, tx_age_s: float, thr_us: int)
     return armed and not link_ok and tx_age_s >= TX_OUTAGE_REARM_GUARD_S and thr_us < ESP_ARM_THR_LIMIT_US
 
 
+# --- gamepad loss -----------------------------------------------------------------------------------------------------
+# The joystick node can vanish mid-flight (cable, battery, /dev/input/js0 re-created): read() then raises ENODEV / EIO
+# (joydev) or returns EOF (a FIFO whose writer closed). The sender must NOT exit (the ESP would only see RC silence and
+# disarm); it keeps sending, centres the sticks, slides the throttle down like the ESP's RC HOLD does, and re-opens the
+# device once per second.
+GAMEPAD_RETRY_S = 1.0
+GAMEPAD_LOST_SLIDE_US_S = 150.0   # same slope as the ESP's RC HOLD (rc_hold_throttle_slide_us_per_s)
+GAMEPAD_LOST_ERRNOS = (errno.ENODEV, errno.EIO)
+
+
+def slide_throttle_down(value_us: float, dt_s: float) -> float:
+    """Absolute-throttle mode while the gamepad is lost: -150 us/s from the last sent value, floor 1000."""
+    return max(float(THR_MIN_US), value_us - GAMEPAD_LOST_SLIDE_US_S * max(0.0, min(dt_s, THR_MAX_DT_S)))
+
+
+class GamepadLink:
+    """The joystick device: reads events, notices that it is gone and re-opens it once per second.
+
+    poll(now) -> (events, change): `events` are (value, ev_type, number) as read (ev_type keeps JS_EVENT_INIT);
+    `change` is "lost" (read failed with ENODEV / EIO, or EOF = a zero-length read, which a live non-blocking joydev
+    never returns), "regained" (the re-open succeeded AND a probe read proved the device is alive) or None. When both
+    happen in one poll the net result "lost" wins. Opening a FIFO succeeds even when nobody writes to it, so a re-open
+    only counts after the probe read returned data or EAGAIN, never EOF. Uses the module-level `os` at call time.
+    """
+
+    def __init__(self, path: str, retry_s: float = GAMEPAD_RETRY_S) -> None:
+        self.path = path
+        self.retry_s = retry_s
+        self.fd: int | None = None
+        self.lost = False
+        self.next_retry = 0.0
+        self._pending: list[bytes] = []   # the event the re-open probe consumed
+
+    def open(self) -> None:
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+
+    def close(self) -> None:
+        self._drop_fd()
+
+    def _drop_fd(self) -> None:
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def _mark_lost(self, now: float) -> None:
+        self._drop_fd()
+        self.lost = True
+        self.next_retry = now + self.retry_s
+        self._pending = []
+
+    def _reopen(self) -> bool:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return False
+        try:
+            raw = os.read(fd, JS_EVENT_SIZE)
+        except BlockingIOError:
+            raw = None                    # open, nothing to say yet: alive
+        except OSError:
+            self._close_quietly(fd)
+            return False
+        if raw is not None and len(raw) == 0:  # EOF: no writer / dead node
+            self._close_quietly(fd)
+            return False
+        self.fd = fd
+        self._pending = [raw] if (raw is not None and len(raw) == JS_EVENT_SIZE) else []
+        return True
+
+    @staticmethod
+    def _close_quietly(fd: int) -> None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def poll(self, now: float) -> tuple[list[tuple[int, int, int]], str | None]:
+        events: list[tuple[int, int, int]] = []
+        change: str | None = None
+        if self.lost:
+            if now < self.next_retry:
+                return events, None
+            self.next_retry = now + self.retry_s
+            if not self._reopen():
+                return events, None
+            self.lost = False
+            change = "regained"
+        raws = self._pending
+        self._pending = []
+        while self.fd is not None:
+            try:
+                raw = os.read(self.fd, JS_EVENT_SIZE)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno in GAMEPAD_LOST_ERRNOS:
+                    self._mark_lost(now)
+                    change = "lost"
+                    break
+                raise
+            if len(raw) == 0:
+                self._mark_lost(now)
+                change = "lost"
+                break
+            if len(raw) < JS_EVENT_SIZE:
+                break
+            raws.append(raw)
+        for raw in raws:
+            _, val, ev_type, num = struct.unpack(JS_EVENT_FMT, raw)
+            events.append((val, ev_type, num))
+        return events, change
+
+
 def hover_cmd_block_reason(key: str, telem: dict | None, telem_age_s: float) -> str | None:
     """
     Sender-side mirror of the firmware calibration lock (`FlightModeManager::step`, `cal_locked`):
@@ -497,12 +615,13 @@ def main() -> None:
                              "sync it to the throttle the ESP is sending. HUD: 'THR RATE' + big target/hEst digits")
     args = parser.parse_args()
 
-    js_fd: int | None = None
+    gamepad: GamepadLink | None = None
     if not args.no_gamepad:
         if not os.path.exists(args.js):
             print(f"[ERR] Gamepad not found at {args.js}. Check `ls /dev/input/js*`.", file=sys.stderr)
             sys.exit(1)
-        js_fd = os.open(args.js, os.O_RDONLY | os.O_NONBLOCK)
+        gamepad = GamepadLink(args.js)
+        gamepad.open()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setblocking(False)
@@ -550,6 +669,11 @@ def main() -> None:
     rearm_guard_ok_t: float | None = None   # monotonic time of the first successful send after that outage
     prev_link_loss_total: int | None = None
     hud_prev_rows = 0
+    gp_lost = False               # the joystick node is gone: sticks centred, throttle sliding down, re-open once per second
+    gp_abs_thr = 0.0              # absolute-throttle mode: the throttle while it slides down
+    gp_prev_t: float | None = None
+    last_thr_us = THR_MIN_US      # what the previous tick sent (the slide starts from it), and its target height
+    last_target_mm = 500
 
     def flash_notice(msg: str, sec: float = 3.0, bell: bool = True) -> None:
         nonlocal notice_msg, notice_until
@@ -661,51 +785,68 @@ def main() -> None:
             if args.duration > 0 and (now - t_start) >= args.duration:
                 break
 
-            # 1. Drain gamepad events
+            # 1. Drain gamepad events (a vanished device is NOT fatal: see GamepadLink / "GAMEPAD LOST")
             last_pressed_btns = []
-            if js_fd is not None:
-                while True:
-                    try:
-                        ev = os.read(js_fd, JS_EVENT_SIZE)
-                        if len(ev) < JS_EVENT_SIZE:
-                            break
-                        _, val, ev_type, num = struct.unpack(JS_EVENT_FMT, ev)
-                        base_type = ev_type & ~0x80
-                        if base_type == JS_EVENT_AXIS:
-                            axes[num] = val
-                            if not args.inspect and num == args.arm_axis:
-                                is_high = val > 16000
-                                if is_high and not arm_axis_was_high:
+            gp_dt = 0.0 if gp_prev_t is None else min(max(0.0, now - gp_prev_t), THR_MAX_DT_S)
+            gp_prev_t = now
+            if gamepad is not None:
+                gp_events, gp_change = gamepad.poll(now)
+                if gp_change == "regained":
+                    gp_lost = False
+                    if thr_rate is None and armed:
+                        # absolute throttle: the stick would make the throttle JUMP from the slid-down value to wherever it
+                        # is now. ARM is dropped instead; the pilot re-arms with RT and the stick at the bottom.
+                        armed = False
+                        flash_notice("GAMEPAD BACK: DISARMED (the absolute throttle would jump) - lower the stick, re-arm with RT!")
+                    else:
+                        flash_notice(f"GAMEPAD BACK: sticks active again, throttle continues from {last_thr_us}")
+                for val, ev_type, num in gp_events:
+                    base_type = ev_type & ~JS_EVENT_INIT
+                    # JS_EVENT_INIT = the device's CURRENT state, replayed after open(): it updates axes / buttons /
+                    # arm_axis_was_high only and fires NO action (RT held while the gamepad comes back must not toggle ARM)
+                    is_init = bool(ev_type & JS_EVENT_INIT)
+                    if base_type == JS_EVENT_AXIS:
+                        axes[num] = val
+                        if not args.inspect and num == args.arm_axis:
+                            is_high = val > 16000
+                            if is_high and not arm_axis_was_high and not is_init:
+                                try_toggle_arm()
+                            arm_axis_was_high = is_high
+                    elif base_type == JS_EVENT_BUTTON:
+                        prev = buttons.get(num, 0)
+                        buttons[num] = val
+                        if val == 1 and prev == 0 and not is_init:
+                            last_pressed_btns.append(num)
+                            if not args.inspect:
+                                if num == args.kill_btn:
+                                    kill_latched = True
+                                    armed = False
+                                    flash_notice("GAMEPAD KILL LATCHED! (press [r] at min thr to reset)")
+                                elif args.arm_btn >= 0 and num == args.arm_btn:
                                     try_toggle_arm()
-                                arm_axis_was_high = is_high
-                        elif base_type == JS_EVENT_BUTTON:
-                            prev = buttons.get(num, 0)
-                            buttons[num] = val
-                            if val == 1 and prev == 0:
-                                last_pressed_btns.append(num)
-                                if not args.inspect:
-                                    if num == args.kill_btn:
-                                        kill_latched = True
-                                        armed = False
-                                        flash_notice("GAMEPAD KILL LATCHED! (press [r] at min thr to reset)")
-                                    elif args.arm_btn >= 0 and num == args.arm_btn:
-                                        try_toggle_arm()
-                                    elif num == args.btn_m0:
-                                        request_mode_change(0)
-                                    elif num == args.btn_m1:
-                                        request_mode_change(1)
-                                    elif num == args.btn_m2:
-                                        request_mode_change(2)
-                                    elif num == args.btn_m3:
-                                        request_mode_change(3)
-                                    elif num == args.btn_m4:
-                                        combo_held = buttons.get(args.btn_combo, 0) == 1
-                                        request_mode_change(4, via_combo=combo_held)
-                                    elif num == args.btn_combo and buttons.get(args.btn_m4, 0) == 1:
-                                        # Bidirectional combo: also works if Y was pressed ms before LB!
-                                        request_mode_change(4, via_combo=True)
-                    except BlockingIOError:
-                        break
+                                elif num == args.btn_m0:
+                                    request_mode_change(0)
+                                elif num == args.btn_m1:
+                                    request_mode_change(1)
+                                elif num == args.btn_m2:
+                                    request_mode_change(2)
+                                elif num == args.btn_m3:
+                                    request_mode_change(3)
+                                elif num == args.btn_m4:
+                                    combo_held = buttons.get(args.btn_combo, 0) == 1
+                                    request_mode_change(4, via_combo=combo_held)
+                                elif num == args.btn_combo and buttons.get(args.btn_m4, 0) == 1:
+                                    # Bidirectional combo: also works if Y was pressed ms before LB!
+                                    request_mode_change(4, via_combo=True)
+                if gp_change == "lost":
+                    gp_lost = True
+                    gp_abs_thr = float(last_thr_us)
+                    axes.clear()                       # nothing a dead stick said before can still act
+                    axes[args.arm_axis] = -32767
+                    buttons.clear()
+                    arm_axis_was_high = False
+                    flash_notice(f"GAMEPAD LOST: sticks centred, throttle sliding down {GAMEPAD_LOST_SLIDE_US_S:.0f} us/s, "
+                                 f"keyboard works, re-opening {args.js} every {GAMEPAD_RETRY_S:.0f} s!", sec=5.0)
 
             # 2. Laptop keyboard controls
             if stdin_fd is not None:
@@ -789,7 +930,7 @@ def main() -> None:
                 thr_prev_armed = armed
                 thr_event = thr_rate.tick(
                     dt_s=thr_dt,
-                    stick_rate_us_s=throttle_stick_to_rate_us_s(raw_thr_axis),
+                    stick_rate_us_s=(-GAMEPAD_LOST_SLIDE_US_S if gp_lost else throttle_stick_to_rate_us_s(raw_thr_axis)),
                     reset=thr_reset,
                     freeze_cause=throttle_rate_freeze_reason(link_ok, telem, telem_age),
                     link_loss_event=thr_ll_event,
@@ -809,8 +950,16 @@ def main() -> None:
             else:
                 roll = axis_to_us(axes.get(args.axis_roll, 0), deadband=args.rp_deadband, expo=args.rp_expo)
                 pitch = axis_to_us(axes.get(args.axis_pitch, 0), deadband=args.rp_deadband, expo=args.rp_expo, invert=True)
-                thr = thr_rate.value() if thr_rate is not None else throttle_axis_to_us(raw_thr_axis)
                 yaw = axis_to_us(axes.get(args.axis_yaw, 0), deadband=args.yaw_deadband, expo=args.yaw_expo)
+                if thr_rate is not None:
+                    thr = thr_rate.value()             # lost gamepad: tick() above slides it down (a freeze still wins)
+                elif gp_lost:
+                    gp_abs_thr = slide_throttle_down(gp_abs_thr, gp_dt)
+                    thr = int(round(gp_abs_thr))
+                else:
+                    thr = throttle_axis_to_us(raw_thr_axis)
+                if gp_lost:
+                    roll = pitch = yaw = 1500
                 tx_age_s = 0.0 if last_tx_ns is None else (time.monotonic_ns() - last_tx_ns) / 1e9
                 if not rearm_guard and rearm_guard_needed(armed, link_ok, tx_age_s, thr):
                     rearm_guard = True
@@ -835,7 +984,10 @@ def main() -> None:
                 bench_gap.cancel()  # a KILL must never wait for a bench gap to expire
             gap_now = time.monotonic()
             gap_active = bench_gap.active(gap_now)
-            target_mm = throttle_axis_to_target_mm(raw_thr_axis)
+            # M1/M2 read the target height from the throttle stick: a lost gamepad must not make it step down, so it is held
+            target_mm = last_target_mm if gp_lost else throttle_axis_to_target_mm(raw_thr_axis)
+            last_target_mm = target_mm
+            last_thr_us = thr
             channels = [roll, pitch, thr, yaw, aux1, 1900, 1000, 1000]
             client_ts_us = (time.monotonic_ns() // 1000) & 0xFFFFFFFF
 
@@ -916,6 +1068,7 @@ def main() -> None:
                         csv_row["gp_roll_us"] = roll
                         csv_row["gp_btns"] = gp_btns_str
                         csv_row["gp_rt"] = gp_rt_val
+                        csv_row["gp_lost"] = 1 if gp_lost else 0
                         csv_row["kill_latched"] = 1 if (kill_latched or esp_kill) else 0
                         csv_row["req_mode"] = req_mode
                         # Max interval between own RC sends since the previous row (monotonic clock);
@@ -1033,6 +1186,8 @@ def main() -> None:
                         alerts = ""
 
                     note = f" | \033[1;33m{notice_msg}\033[0m" if now < notice_until else ""
+                    if gp_lost:
+                        note += " | \033[1;41m GAMEPAD LOST \033[0m"
                     if bench_gap.active(now):
                         note += f" | \033[1;45m GAP TEST {bench_gap.total_ms} мс (ще {bench_gap.remaining_ms(now)} мс) \033[0m"
                     thr_tag = ("\033[1;33mTHR RATE FROZEN\033[0m " if thr_rate.frozen else "\033[1;36mTHR RATE\033[0m ") if thr_rate is not None else ""
@@ -1074,8 +1229,8 @@ def main() -> None:
     finally:
         if old_tty is not None and stdin_fd is not None:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
-        if js_fd is not None:
-            os.close(js_fd)
+        if gamepad is not None:
+            gamepad.close()
         if csv_file is not None:
             csv_file.flush()
             csv_file.close()

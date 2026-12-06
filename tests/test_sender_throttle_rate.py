@@ -231,7 +231,7 @@ def test_hud_frame_moves_up_over_the_previous_frame() -> None:
 
 # --- the real sender in a pty ----------------------------------------------------------------------------
 
-Pkt = namedtuple("Pkt", "t seq thr aux1 flags")
+Pkt = namedtuple("Pkt", "t seq thr aux1 flags roll pitch yaw target")
 AX_THR, AX_RT = 1, 4
 FULL_UP = -32767
 
@@ -347,6 +347,11 @@ def _run(timeline, duration: float, tmp_path: Path, extra: list[str] | None = No
                 os.write(master, payload)
             elif kind == "js":
                 os.write(fifo_w, payload)
+            elif kind == "js_close":      # the gamepad vanishes: the last writer closes, the sender's read() returns EOF
+                os.close(fifo_w)
+                fifo_w = None
+            elif kind == "js_open":       # the gamepad is back: a writer appears again (the sender re-opens within 1 s)
+                fifo_w = os.open(fifo, os.O_RDWR)
             else:
                 payload()
         proc.wait(timeout=duration + 15)
@@ -363,7 +368,7 @@ def _run(timeline, duration: float, tmp_path: Path, extra: list[str] | None = No
         rx.close()
     assert proc.returncode == 0
     assert len(got) > 20
-    return [Pkt(t - t0, f[1], f[5], f[7], f[12]) for t, f in got]
+    return [Pkt(t - t0, f[1], f[5], f[7], f[12], f[3], f[4], f[6], f[14]) for t, f in got]
 
 
 def at(pkts: list[Pkt], t: float) -> Pkt:
@@ -694,7 +699,7 @@ def _run_inproc(monkeypatch, tmp_path: Path, timeline, duration: float, esp: Fak
     finally:
         os.close(fifo_w)
     assert not th.is_alive() and not errors, errors
-    pkts = [Pkt(t - t0, f[1], f[5], f[7], f[12]) for t, f in fake.sent]
+    pkts = [Pkt(t - t0, f[1], f[5], f[7], f[12], f[3], f[4], f[6], f[14]) for t, f in fake.sent]
     return InProc(pkts, fake, esp, out.getvalue(), t0)
 
 
