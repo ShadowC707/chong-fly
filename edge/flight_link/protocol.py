@@ -4,14 +4,17 @@ Layout facts (verified against the C++ header, see tests/test_flight_link_protoc
   * every struct sits inside `#pragma pack(push, 1)` -> no padding, offsets are
     plain running sums of field widths;
   * the ESP32-S3 (Xtensa LX7) is little-endian -> struct prefix '<';
-  * 0xCF52 telemetry: 264 bytes, trailing CRC16-CCITT (poly 0x1021, init 0xFFFF,
-    no reflection, no final xor) over the first 262 bytes, stored little-endian;
+  * 0xCF52 telemetry: 282 bytes (current firmware) or 264 bytes (older firmware, without the
+    18-byte link-diagnostics block); trailing CRC16-CCITT (poly 0x1021, init 0xFFFF, no
+    reflection, no final xor) over all preceding bytes, stored little-endian. The 264-byte
+    layout is exactly the first 262 bytes of the 282-byte one (the diagnostics block sits just
+    before the CRC), so the layout is told apart by the datagram length;
   * 0xCF53 AUTO setpoint: 18 bytes, trailing XOR crc8 over the first 17 bytes
     (the header comment says "20-byte", the static_assert and the firmware say 18);
   * 0xCF54 RC: 31 bytes, XOR crc8 over the first 30 bytes.
 Pure stdlib; no NumPy.
 """
-from dataclasses import make_dataclass
+from dataclasses import field, make_dataclass
 from enum import IntEnum
 import struct
 
@@ -20,7 +23,8 @@ MAGIC_FLIGHT_RC = 0xCF54
 MAGIC_AUTO_SETPOINT = 0xCF53
 MAGIC_TELEMETRY = 0xCF52
 
-TELEMETRY_SIZE = 264
+TELEMETRY_SIZE = 282          # current firmware: + 18-byte link-diagnostics block before the CRC
+TELEMETRY_SIZE_V1 = 264       # older firmware: no diagnostics block
 AUTO_SETPOINT_SIZE = 18
 FLIGHT_RC_SIZE = 31
 MAX_TTL_MS = 40
@@ -57,6 +61,7 @@ RC_FLAG_M4_UNLOCK_COMBO = 0x02
 RC_FLAG_SET_HOVER_PWM = 0x04
 RC_FLAG_ALT_GAIN_1X = 0x08
 RC_FLAG_ENABLE_AUTO = 0x10
+RC_FLAG_CLEAR_HOVER_PWM = 0x20
 
 # FlightTelemUdpPacket::status_flags
 STATUS_ARMED = 1 << 0
@@ -71,6 +76,7 @@ STATUS_ALT_FAIL_HOLD = 1 << 8
 STATUS_ALT_FAIL_MANUAL_LATCH = 1 << 9
 STATUS_TOF_I2C_400K_FALLBACK = 1 << 10
 STATUS_ALT_GAIN_1X = 1 << 11
+STATUS_HOVER_FROM_NVS = 1 << 12
 
 # AutoSetpointUdpPacket::flags
 AUTO_FLAG_VALID = 0x01
@@ -101,7 +107,7 @@ def crc16_ccitt(data):
 
 
 # (C++ member name, struct code, element count) in declaration order.
-TELEMETRY_FIELDS = (
+TELEMETRY_FIELDS_V1 = (   # 264 bytes: older firmware
     ('magic', 'H', 1), ('seq', 'I', 1), ('esp_ts_us', 'I', 1), ('echo_client_ts_us', 'I', 1),
     ('crsf_period_us', 'H', 1), ('msp_crc_errors', 'H', 1),
     ('active_mode', 'B', 1), ('prev_mode', 'B', 1), ('mode_reason', 'B', 1),
@@ -121,6 +127,17 @@ TELEMETRY_FIELDS = (
     ('tof_sample_id', 'H', 1), ('tof_dist_mm', 'H', 64),
     ('crc16', 'H', 1),
 )
+# 18 bytes inserted before the CRC by the current firmware (uptime / reboot / RSSI / RC-link watchdog).
+TELEMETRY_DIAG_FIELDS = (
+    ('uptime_ms', 'I', 1), ('boot_count', 'H', 1), ('reset_reason', 'B', 1), ('wifi_rssi_dbm', 'b', 1),
+    ('link_loss_total', 'H', 1), ('link_loss_while_armed', 'H', 1), ('rc_gap_ms', 'H', 1),
+    ('max_rc_gap_1s_ms', 'H', 1), ('max_rc_gap_ms', 'H', 1),
+)
+TELEMETRY_FIELDS = TELEMETRY_FIELDS_V1[:-1] + TELEMETRY_DIAG_FIELDS + TELEMETRY_FIELDS_V1[-1:]   # 282 bytes
+# What a 264-byte packet reports for the diagnostics it does not carry (-127 = 'no RSSI', as in the firmware).
+TELEMETRY_DIAG_DEFAULTS = dict(uptime_ms=0, boot_count=0, reset_reason=0, wifi_rssi_dbm=-127,
+                               link_loss_total=0, link_loss_while_armed=0, rc_gap_ms=0,
+                               max_rc_gap_1s_ms=0, max_rc_gap_ms=0)
 AUTO_SETPOINT_FIELDS = (('magic', 'H', 1), ('sensor_seq_echo', 'I', 1), ('ttl_ms', 'H', 1),
                         ('trpy_pwm', 'H', 4), ('flags', 'B', 1), ('crc8', 'B', 1))
 FLIGHT_RC_FIELDS = (('magic', 'H', 1), ('seq', 'H', 1), ('client_ts_us', 'I', 1), ('ch', 'H', 8),
@@ -133,9 +150,10 @@ def _struct(fields):
 
 
 TELEMETRY_STRUCT = _struct(TELEMETRY_FIELDS)
+TELEMETRY_STRUCT_V1 = _struct(TELEMETRY_FIELDS_V1)
 AUTO_SETPOINT_STRUCT = _struct(AUTO_SETPOINT_FIELDS)
 FLIGHT_RC_STRUCT = _struct(FLIGHT_RC_FIELDS)
-assert TELEMETRY_STRUCT.size == TELEMETRY_SIZE
+assert TELEMETRY_STRUCT.size == TELEMETRY_SIZE and TELEMETRY_STRUCT_V1.size == TELEMETRY_SIZE_V1
 assert AUTO_SETPOINT_STRUCT.size == AUTO_SETPOINT_SIZE and FLIGHT_RC_STRUCT.size == FLIGHT_RC_SIZE
 
 
@@ -174,7 +192,11 @@ def _unpack(struct_, fields, data):
     return out
 
 
-TelemetryPacket = _record('TelemetryPacket', TELEMETRY_FIELDS)
+# has_diag is False for a 264-byte packet: the diagnostics fields then hold TELEMETRY_DIAG_DEFAULTS, not measurements.
+TelemetryPacket = make_dataclass(
+    'TelemetryPacket',
+    [(n, tuple if k > 1 else int) for n, _, k in TELEMETRY_FIELDS] + [('has_diag', bool, field(default=True))],
+    frozen=True)
 AutoSetpointPacket = _record('AutoSetpointPacket', AUTO_SETPOINT_FIELDS)
 FlightRcPacket = _record('FlightRcPacket', FLIGHT_RC_FIELDS)
 
@@ -183,21 +205,29 @@ def _values(values):
     return dict(values) if isinstance(values, dict) else dict(vars(values))
 
 
-def encode_telemetry(values):
-    """Serialise field values (mapping or TelemetryPacket); magic and crc16 are always recomputed."""
-    d = dict(_values(values), magic=MAGIC_TELEMETRY, crc16=0)
-    body = _pack(TELEMETRY_STRUCT, TELEMETRY_FIELDS, d)
+def encode_telemetry(values, *, legacy=False):
+    """Serialise field values (mapping or TelemetryPacket); magic and crc16 are always recomputed.
+    Missing diagnostics fields take TELEMETRY_DIAG_DEFAULTS; legacy=True emits the 264-byte older layout."""
+    d = {**TELEMETRY_DIAG_DEFAULTS, **_values(values), 'magic': MAGIC_TELEMETRY, 'crc16': 0}
+    struct_, fields = (TELEMETRY_STRUCT_V1, TELEMETRY_FIELDS_V1) if legacy else (TELEMETRY_STRUCT, TELEMETRY_FIELDS)
+    body = _pack(struct_, fields, d)
     return body[:-2]+struct.pack('<H', crc16_ccitt(body[:-2]))
 
 
 def decode_telemetry(data):
+    """Decode 0xCF52. The datagram length selects the layout: 282 -> current firmware, 264 -> older
+    firmware (has_diag=False, diagnostics fields = TELEMETRY_DIAG_DEFAULTS). Any other length is 'size'."""
     if not isinstance(data, (bytes, bytearray, memoryview)): raise ProtocolError('type')
     data = bytes(data)
-    if len(data) != TELEMETRY_SIZE: raise ProtocolError('size', f'{len(data)} != {TELEMETRY_SIZE}')
+    if len(data) == TELEMETRY_SIZE: struct_, fields, legacy = TELEMETRY_STRUCT, TELEMETRY_FIELDS, False
+    elif len(data) == TELEMETRY_SIZE_V1: struct_, fields, legacy = TELEMETRY_STRUCT_V1, TELEMETRY_FIELDS_V1, True
+    else: raise ProtocolError('size', f'{len(data)} not in ({TELEMETRY_SIZE}, {TELEMETRY_SIZE_V1})')
     if struct.unpack_from('<H', data)[0] != MAGIC_TELEMETRY: raise ProtocolError('magic')
-    if crc16_ccitt(data[:-2]) != struct.unpack_from('<H', data, TELEMETRY_SIZE-2)[0]:
+    if crc16_ccitt(data[:-2]) != struct.unpack_from('<H', data, len(data)-2)[0]:
         raise ProtocolError('crc')
-    return TelemetryPacket(**_unpack(TELEMETRY_STRUCT, TELEMETRY_FIELDS, data))
+    values = _unpack(struct_, fields, data)
+    if legacy: values.update(TELEMETRY_DIAG_DEFAULTS, has_diag=False)
+    return TelemetryPacket(**values)
 
 
 def encode_auto_setpoint(sensor_seq_echo, ttl_ms, trpy_pwm, *, valid=True):
