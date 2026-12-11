@@ -231,7 +231,7 @@ def test_hud_frame_moves_up_over_the_previous_frame() -> None:
 
 # --- the real sender in a pty ----------------------------------------------------------------------------
 
-Pkt = namedtuple("Pkt", "t seq thr aux1 flags roll pitch yaw target")
+Pkt = namedtuple("Pkt", "t seq thr aux1 flags roll pitch yaw target req", defaults=(None,))   # req = the requested mode byte
 AX_THR, AX_RT = 1, 4
 FULL_UP = -32767
 
@@ -255,6 +255,8 @@ class FakeEsp:
         self.hover_est = 1310
         self.crsf_override: int | None = None   # e.g. the throttle the ESP slid down to during RC HOLD
         self.mode_id = 3
+        self.reason = 1                    # the ModeReason code in the telemetry (1 = USER_REQ)
+        self.takeoff = False               # STATUS_TAKEOFF in the telemetry
         self.armed = False                 # the ESP's own state, armed like flight_modes.hpp: ARM >= 1700 and throttle < 1050
         self.arm_events = 0                # how many times it armed (a re-arm after a link-loss disarm shows up here)
         self._last_rx: float | None = None
@@ -277,10 +279,12 @@ class FakeEsp:
             flags |= sender.STATUS_ARMED
         if self.rc_hold:
             flags |= sender.STATUS_RC_HOLD
+        if self.takeoff:
+            flags |= sender.STATUS_TAKEOFF
         self._seq += 1
         fields = [
             flight_logger.FLIGHT_TELEM_MAGIC, self._seq, 1_000_000, 0, 20000, 0,
-            self.mode_id, 0, 1, flags, 0, self.hover_est, 25, 500, 4, 5, 12, 15, 45, 0, 0, 0, 0, 0, 2048, 0, 0, 0,
+            self.mode_id, 0, self.reason, flags, 0, self.hover_est, 25, 500, 4, 5, 12, 15, 45, 0, 0, 0, 0, 0, 2048, 0, 0, 0,
             1500, 1500, crsf_t, 1500, 1500, 1500, 1500, 1000, 1900,
             1000, 1000, 1000, 1000, 0, 0, 0, 0, 0, 0, 0, 0,
             1245, 340, 85, 482, 500, 5, 100, 0, 0, 0, 0, 110, 50, *([1200] * 64),
@@ -314,7 +318,7 @@ def _run(timeline, duration: float, tmp_path: Path, extra: list[str] | None = No
                 got.append((time.monotonic(), f))
                 if esp is not None:
                     try:
-                        rx.sendto(esp.reply(f[7], f[5]), addr)
+                        rx.sendto(esp.reply_rc(f) if hasattr(esp, "reply_rc") else esp.reply(f[7], f[5]), addr)
                     except OSError:
                         return
 
@@ -368,7 +372,7 @@ def _run(timeline, duration: float, tmp_path: Path, extra: list[str] | None = No
         rx.close()
     assert proc.returncode == 0
     assert len(got) > 20
-    return [Pkt(t - t0, f[1], f[5], f[7], f[12], f[3], f[4], f[6], f[14]) for t, f in got]
+    return [Pkt(t - t0, f[1], f[5], f[7], f[12], f[3], f[4], f[6], f[14], f[11]) for t, f in got]
 
 
 def at(pkts: list[Pkt], t: float) -> Pkt:

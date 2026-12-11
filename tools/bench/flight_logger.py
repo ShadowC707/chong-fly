@@ -81,6 +81,15 @@ REASON_NAMES = {
     10: "LINK_LOSS_DISARM",
     11: "KILL_SWITCH",
     12: "AUTO_LEASE_EXPIRED",
+    13: "TAKEOFF_START",
+    14: "TAKEOFF_COMPLETE",
+    15: "TAKEOFF_TIMEOUT",
+    16: "TAKEOFF_ABORT_STICKS",
+    17: "TAKEOFF_ABORT_TILT",
+    18: "TAKEOFF_ABORT_ALT_LOST",
+    19: "DENY_TAKEOFF",
+    20: "TAKEOFF_ABORT_USER",
+    21: "TAKEOFF_ABORT_RC_HOLD",
 }
 
 
@@ -162,6 +171,7 @@ def decode_telem(data: bytes, rx_mono_us: int) -> dict | None:
         "status_flags": f[9],
         "armed": int(bool(f[9] & 0x01)),
         "rc_hold": int(bool(f[9] & (1 << 13))),  # ARMED and held by the STAGE1 RC failsafe
+        "takeoff": int(bool(f[9] & (1 << 14))),  # auto take-off ramp in progress (the ESP owns the throttle, active mode M3)
         "hover_cal_pwm": f[10],
         "hover_cal_src": ("NVS" if (f[9] & (1 << 12)) else "sender") if (f[9] & (1 << 7)) else "none",
         "hover_est_pwm": f[11],
