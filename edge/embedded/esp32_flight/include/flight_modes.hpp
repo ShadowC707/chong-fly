@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file flight_modes.hpp
- * @brief M0-M5 Flight Mode State Machine, Safety Interlocks, Optical Flow Drift Damping,
+ * @brief M0-M5 Flight Mode State Machine, Safety Interlocks, Optical Flow Drift Damping, Auto Take-off (TAKEOFF),
  *        Altimeter Failure 1s Hold -> Bumpless M3 Fallback, Live M3 Hover Estimator and the
  *        two-stage RC failsafe (STAGE1 RC HOLD -> STAGE2 DISARM).
  */
@@ -66,6 +66,7 @@ struct ModeStepOutput {
     bool alt_fail_manual_latch = false;
     RcLinkStage rc_stage = RcLinkStage::DISARM;
     bool rc_hold = false;  // ARMED and held by STAGE1 (telemetry kStatusRcHold)
+    bool takeoff = false;  // auto take-off ramp in progress (telemetry kStatusTakeoff); the active mode stays M3 meanwhile
     int16_t target_height_mm = 500;
     int16_t computed_height_mm = 0;
     uint16_t hover_est_pwm = 0;
@@ -82,6 +83,7 @@ public:
     bool load_nvs_hover_pwm(uint16_t saved_pwm, float gain_scale = 0.5f) {
         if (alt_hold_.configure_hover(static_cast<float>(saved_pwm), hw_.bf_motor_idle_pwm, gain_scale)) {
             hover_from_nvs_ = true;
+            persist_hover_pwm_ = saved_pwm;
             return true;
         }
         return false;
@@ -154,6 +156,18 @@ public:
                         uint32_t now_us) {
         const float safe_dt = std::clamp(dt_s, 0.005f, 0.100f);
 
+        // 0. Altimeter height (the same formula M3 / AltitudeHold use) for the take-off logic, and the request edges: a take-off
+        //    starts on the RISING edge of kRcFlagTakeoff or of req_mode == M1 (a held flag / request never re-triggers it).
+        const float alt_cos = std::cos(alt_sample.roll_rad) * std::cos(alt_sample.pitch_rad);
+        const float alt_h_m = (alt_sample.slant_range_m + 0.018f) * alt_cos;
+        const bool alt_h_ok = alt_sample.valid && std::isfinite(alt_h_m) && alt_h_m > 0.0f;
+        const bool on_ground = alt_h_ok && alt_h_m < hw_.takeoff_ground_m;
+        const bool takeoff_flag_now = (in.flags & protocol::kRcFlagTakeoff) != 0;
+        const bool takeoff_flag_edge = takeoff_flag_now && !prev_takeoff_flag_;
+        const bool req_m1_edge = in.req_mode == FlightMode::M1_HOVER && prev_req_mode_ != FlightMode::M1_HOVER;
+        prev_takeoff_flag_ = takeoff_flag_now;
+        prev_req_mode_ = in.req_mode;
+
         // 1. Process explicit hover PWM calibration (SET / CLEAR) & gain scale updates.
         //    Calibration is LOCKED while armed in any mode except M3_NORMAL (i.e. M1/M2/M4/M5):
         //    SET_HOVER and CLEAR_HOVER are ignored there (the sender shows "h ignored in Mx").
@@ -161,17 +175,19 @@ public:
         //    PREVIOUS tick (this block runs before the ARM state machine), so the very frame that
         //    disarms / leaves M3 is still treated as locked/unlocked by the old state.
         const float gain_scale = (in.flags & protocol::kRcFlagAltGain1x) ? 1.0f : 0.5f;
-        const bool cal_locked = armed_ && active_mode_ != FlightMode::M3_NORMAL;
+        const bool cal_locked = armed_ && (active_mode_ != FlightMode::M3_NORMAL || takeoff_active_);
         const bool cal_cmd_clear = (in.flags & protocol::kRcFlagClearHoverPwm) ||
                                    ((in.flags & protocol::kRcFlagSetHoverPwm) && in.hover_cal_pwm == 0u);
         const bool cal_cmd_set = !cal_cmd_clear && (in.flags & protocol::kRcFlagSetHoverPwm);
         if (cal_cmd_clear && !cal_locked) {
             alt_hold_.clear_calibration();
             hover_from_nvs_ = false;
+            persist_hover_pwm_ = 0;
         } else if (cal_cmd_set && !cal_locked) {
             if (alt_hold_.configure_hover(static_cast<float>(in.hover_cal_pwm),
                                           hw_.bf_motor_idle_pwm, gain_scale)) {
                 hover_from_nvs_ = false;  // Explicitly set from sender
+                persist_hover_pwm_ = in.hover_cal_pwm;  // only an explicit SET reaches NVS (a take-off seed never does)
             }
         } else if (alt_hold_.calibrated()) {
             alt_hold_.set_gain_scale(gain_scale);  // also runs when a SET/CLEAR was ignored (locked)
@@ -218,6 +234,11 @@ public:
                                      (std::abs(static_cast<int>(in.raw_ch[1]) - 1500) <= 45) &&
                                      (std::abs(static_cast<int>(in.raw_ch[3]) - 1500) <= 45);
 
+        // 3b. Auto take-off: start / abort / ramp / hand-off to AltitudeHold (M1). Runs before the mode transitions (step 4),
+        //     which it blocks while a take-off is in progress.
+        takeoff_update(in, att, rc_hold, sticks_centered, alt_h_ok, alt_h_m, on_ground,
+                       takeoff_flag_edge, req_m1_edge, gain_scale, safe_dt);
+
         // Pilot stick override in M5 AUTO -> immediate handover to M2 CALM (or M3 if uncalibrated)
         if (!rc_hold && active_mode_ == FlightMode::M5_AUTO && !sticks_centered) {
             set_mode(alt_hold_.calibrated() ? FlightMode::M2_CALM : FlightMode::M3_NORMAL,
@@ -232,8 +253,8 @@ public:
         }
         const bool stale_alt_req = alt_fail_manual_latch_ && !alt_fail_ack_ &&
                                    (in.req_mode == FlightMode::M1_HOVER || in.req_mode == FlightMode::M2_CALM);
-        if (!rc_hold && in.req_mode != active_mode_ && !alt_fail_hold_active_ && !stale_alt_req) {
-            try_transition(in.req_mode, sticks_centered, in.flags, alt_sample.valid);
+        if (!rc_hold && !takeoff_active_ && in.req_mode != active_mode_ && !alt_fail_hold_active_ && !stale_alt_req) {
+            try_transition(in.req_mode, sticks_centered, in.flags, alt_sample.valid, on_ground);
         }
 
         // 5. ARM state machine (M0 SENSORS strictly locks motors & prevents ARM)
@@ -255,14 +276,21 @@ public:
             alt_hold_.reset();
             m3_slewed_thr_ = 1000.0f;
             m4_resume_slew_ = false;
+            takeoff_reset();
         } else if (!armed_ && !arm_edge_required_) {
             // Rising ARM: require low throttle stick in manual modes, or valid altimeter in M1/M2
             if (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM) {
                 if (alt_hold_.calibrated() && alt_sample.valid && in.raw_ch[2] < 1050) {
-                    armed_ = true;
-                    reason_ = ModeReason::USER_REQ;
-                    alt_hold_.reset();
-                    alt_hold_.synchronize_output(hw_.bf_motor_idle_pwm);
+                    if (on_ground) {
+                        // Armed in M1/M2 on the floor the altimeter is out of AltitudeHold's range: it would hold the hover
+                        // throttle for 1 s (ALT_FAIL_HOLD_1S) on the ground. Arm in M3 and use the take-off instead.
+                        reason_ = ModeReason::DENY_TAKEOFF;
+                    } else {
+                        armed_ = true;
+                        reason_ = ModeReason::USER_REQ;
+                        alt_hold_.reset();
+                        alt_hold_.synchronize_output(hw_.bf_motor_idle_pwm);
+                    }
                 }
             } else if (in.raw_ch[2] < 1050) {
                 armed_ = true;
@@ -324,6 +352,15 @@ public:
             out_pitch = in.raw_ch[1];
             out_yaw   = in.raw_ch[3];
         } else if (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM) {
+            if (takeoff_target_override_) {
+                // After the take-off the target stays at takeoff_target_m until the pilot's target changes noticeably
+                if (std::abs(static_cast<float>(in.target_alt_mm) - static_cast<float>(takeoff_target_ref_mm_)) >=
+                    hw_.takeoff_target_release_mm) {
+                    takeoff_target_override_ = false;
+                } else {
+                    tgt_mm = static_cast<int16_t>(std::lround(hw_.takeoff_target_m * 1000.0f));
+                }
+            }
             out_thr = step_altitude_managed_throttle(alt_sample, now_s, safe_dt, tgt_mm * 0.001f);
 
             // Note: step_altitude_managed_throttle may have transitioned active_mode_ to M3_NORMAL!
@@ -369,13 +406,27 @@ public:
         bool hover_est_ran = false;  // set only on an armed M3 tick outside RC HOLD; any other tick clears the estimate
         if (rc_hold) {
             // STAGE1 outputs were produced above
+        } else if (armed_ && takeoff_active_) {
+            // TAKEOFF ramp: the pilot's sticks were centred when it started (moving them aborts it), BF ANGLE levels the
+            // craft; the throttle comes from the ramp. m3_slewed_thr_ follows it, so an abort / STAGE1 continues from here.
+            out_roll = out_pitch = out_yaw = 1500;
+            out_thr = static_cast<uint16_t>(std::lround(std::clamp(takeoff_thr_, 1000.0f, 2000.0f)));
+            m3_slewed_thr_ = takeoff_thr_;
+            computed_height_m_ = alt_h_ok ? alt_h_m : 0.0f;
         } else if (armed_ && active_mode_ == FlightMode::M3_NORMAL) {
             // Throttle expo + slew <= 1200 us/s (also handles bumpless ramp from saved hover after ALT FAIL!)
             const float raw_t = std::clamp((static_cast<float>(in.raw_ch[2]) - 1000.0f) / 1000.0f, 0.0f, 1.0f);
             // Gentle mid-stick expo centered at 0.35
             const float target_thr = 1000.0f + 1000.0f * (0.85f * raw_t + 0.15f * raw_t * raw_t);
-            const float max_delta = hw_.m3_throttle_slew_us_per_s * safe_dt;
-            m3_slewed_thr_ = std::clamp(target_thr, m3_slewed_thr_ - max_delta, m3_slewed_thr_ + max_delta);
+            const float max_up = hw_.m3_throttle_slew_us_per_s * safe_dt;
+            float max_down = max_up;
+            if (takeoff_abort_slide_) {
+                // After a take-off timeout / abort the throttle goes DOWN gently (not at the 1200 us/s M3 slew) until motor idle,
+                // or until the pilot asks for at least what is being sent
+                max_down = hw_.takeoff_abort_slide_us_s * safe_dt;
+                if (m3_slewed_thr_ <= hw_.bf_motor_idle_pwm + 0.5f || target_thr >= m3_slewed_thr_) takeoff_abort_slide_ = false;
+            }
+            m3_slewed_thr_ = std::clamp(target_thr, m3_slewed_thr_ - max_down, m3_slewed_thr_ + max_up);
             out_thr = static_cast<uint16_t>(std::lround(std::clamp(m3_slewed_thr_, 1000.0f, 2000.0f)));
 
             const float cmd_roll_deg  = apply_expo(u_roll, 0.25f) * 25.0f;
@@ -454,14 +505,14 @@ public:
         out.alt_fail_manual_latch = alt_fail_manual_latch_;
         out.rc_stage = stage;
         out.rc_hold = rc_hold && armed_;
+        out.takeoff = takeoff_active_ && armed_;
         out.target_height_mm = tgt_mm;
         out.computed_height_mm = static_cast<int16_t>(std::lround(computed_height_m_ * 1000.0f));
         out.hover_est_pwm = hover_est_.pwm();
         out.hover_est_samples = hover_est_.samples();
         out.hover_from_nvs = alt_hold_.calibrated() && hover_from_nvs_;
-        out.nvs_hover_pwm = alt_hold_.calibrated()
-                                ? static_cast<uint16_t>(std::lround(alt_hold_.hover_pwm()))
-                                : 0u;
+        // NVS follows ONLY explicit calibration (load / sender SET / CLEAR): a take-off seed lives in RAM and never reaches flash
+        out.nvs_hover_pwm = persist_hover_pwm_;
         return out;
     }
 
@@ -477,6 +528,124 @@ private:
         reason_ = why;
     }
 
+    // ---- Auto take-off -------------------------------------------------------------------------------------------------
+    // Armed M3 on the ground -> throttle ramp -> (valid height >= takeoff_handoff_m) AltitudeHold in M1, seeded from the ramp.
+    // Start: the M1 request rises from M3 (path a), or kRcFlagTakeoff rises while M1 is requested (path b: M1 was requested before).
+    // The active mode stays M3 during the ramp (telemetry: kStatusTakeoff). Throttle ramp, in order:
+    //   fast stage   takeoff_ramp_us_s up to the knee (1400 us, or hover_cal - 100 when a hover_cal is valid),
+    //   fine stage   takeoff_fine_ramp_us_s until LIFT-OFF (height >= ground + takeoff_liftoff_dh_m for 2 ticks),
+    //   hold         the throttle stays for takeoff_hold_s after lift-off (the fine ramp resumes if 0.15 m is not reached),
+    //   ceiling      min(1800, hover_cal + 200) with a valid hover_cal, else 1750: takeoff_cap_dwell_s there without a valid
+    //                height >= handoff -> TAKEOFF_TIMEOUT.
+    // Hand-off: hover_pwm for AltitudeHold := throttle - takeoff_seed_margin_us (RAM only, never NVS), reset() first so the
+    // first update has no slew limit, target takeoff_target_m. Aborts (all -> M3, throttle continues from the ramp value and
+    // slides down at takeoff_abort_slide_us_s unless it is STAGE1, which slides by itself): roll / pitch / yaw stick moved,
+    // tilt > takeoff_abort_tilt_deg, altimeter invalid for takeoff_alt_lost_s, pilot requests M3, STAGE1, timeout. KILL, STAGE2,
+    // tilt > 60 deg and ARM low go through the normal disarm paths. Every abort sets alt_fail_manual_latch_ (stale M1/M2
+    // requests are ignored until the pilot requests M3), so an abort is never undone by the request that started it.
+    void takeoff_reset() {
+        takeoff_active_ = false;
+        takeoff_abort_slide_ = false;
+        takeoff_target_override_ = false;
+    }
+
+    void takeoff_abort(ModeReason why, bool slide_down) {
+        takeoff_active_ = false;
+        takeoff_abort_slide_ = slide_down;
+        alt_fail_manual_latch_ = true;
+        alt_fail_ack_ = false;
+        reason_ = why;
+    }
+
+    void takeoff_update(const PilotInput& in, const AttitudeFeedback& att, bool rc_hold, bool sticks_centered,
+                        bool h_ok, float h_m, bool on_ground, bool start_flag_edge, bool start_req_edge,
+                        float gain_scale, float dt) {
+        if (takeoff_active_) {
+            if (!armed_ || active_mode_ != FlightMode::M3_NORMAL) { takeoff_reset(); return; }  // defensive: never reached
+            if (rc_hold) { takeoff_abort(ModeReason::TAKEOFF_ABORT_RC_HOLD, false); return; }
+            if (in.req_mode == FlightMode::M3_NORMAL) { takeoff_abort(ModeReason::TAKEOFF_ABORT_USER, true); return; }
+            if (!sticks_centered) { takeoff_abort(ModeReason::TAKEOFF_ABORT_STICKS, true); return; }
+            if (att.fresh && (std::abs(att.roll_deg) > hw_.takeoff_abort_tilt_deg ||
+                              std::abs(att.pitch_deg) > hw_.takeoff_abort_tilt_deg)) {
+                takeoff_abort(ModeReason::TAKEOFF_ABORT_TILT, true);
+                return;
+            }
+            takeoff_alt_lost_s_ = h_ok ? 0.0f : takeoff_alt_lost_s_ + dt;
+            if (takeoff_alt_lost_s_ > hw_.takeoff_alt_lost_s) { takeoff_abort(ModeReason::TAKEOFF_ABORT_ALT_LOST, true); return; }
+
+            // ground reference: tracked while the throttle is far below any lift-off, so it is the floor reading
+            if (h_ok && takeoff_thr_ < 1300.0f) takeoff_ground_m_ += 0.2f * (h_m - takeoff_ground_m_);
+            // lift-off detection (2 consecutive ticks above the reference)
+            if (!takeoff_lifted_) {
+                takeoff_lift_ticks_ = (h_ok && h_m >= takeoff_ground_m_ + hw_.takeoff_liftoff_dh_m) ? takeoff_lift_ticks_ + 1 : 0;
+                if (takeoff_lift_ticks_ >= 2) { takeoff_lifted_ = true; takeoff_since_lift_s_ = 0.0f; }
+            } else {
+                takeoff_since_lift_s_ += dt;
+            }
+            // throttle
+            const bool holding = takeoff_lifted_ && takeoff_since_lift_s_ < hw_.takeoff_hold_s;
+            if (!holding) {
+                const float rate = (takeoff_thr_ < takeoff_knee_us_) ? hw_.takeoff_ramp_us_s : hw_.takeoff_fine_ramp_us_s;
+                takeoff_thr_ = std::min(takeoff_cap_us_, takeoff_thr_ + rate * dt);
+            }
+            if (takeoff_thr_ >= takeoff_cap_us_ - 0.01f) {
+                takeoff_at_cap_s_ += dt;
+                if (takeoff_at_cap_s_ >= hw_.takeoff_cap_dwell_s) { takeoff_abort(ModeReason::TAKEOFF_TIMEOUT, true); return; }
+            }
+            // hand-off
+            takeoff_above_ticks_ = (h_ok && h_m >= hw_.takeoff_handoff_m) ? takeoff_above_ticks_ + 1 : 0;
+            if (takeoff_above_ticks_ >= 3) {
+                const float seed = std::clamp(takeoff_thr_ - hw_.takeoff_seed_margin_us,
+                                              AltitudeHold::kHoverPwmMin, AltitudeHold::kHoverPwmMax);
+                alt_hold_.reset();  // fresh integrator / velocity, and no slew limit on the first update (has_pwm_ = false)
+                alt_hold_.configure_hover(seed, hw_.bf_motor_idle_pwm, gain_scale);
+                hover_from_nvs_ = false;
+                saved_hover_pwm_ = seed;
+                alt_fail_hold_active_ = false;
+                takeoff_active_ = false;     // (alt_fail_manual_latch_ is already false: the start cleared it and an abort ends the take-off)
+                takeoff_abort_slide_ = false;
+                takeoff_target_override_ = true;
+                takeoff_target_ref_mm_ = in.target_alt_mm;
+                set_mode(FlightMode::M1_HOVER, ModeReason::TAKEOFF_COMPLETE);
+            }
+            return;
+        }
+
+        // ---- not running: should one start? (rising edge of the flag or of the M1 request from M3) ----
+        // The flag only works TOGETHER with an M1 request (what the sender sends): after the hand-off the ESP is in M1, and an M3
+        // request still standing would end the take-off at once (TAKEOFF_ABORT_USER) or drop the craft out of M1 at 0.15 m.
+        if (start_flag_edge && in.req_mode != FlightMode::M1_HOVER && armed_) { reason_ = ModeReason::DENY_TAKEOFF; return; }
+        const bool start_req = (start_flag_edge && in.req_mode == FlightMode::M1_HOVER) ||
+                               (start_req_edge && active_mode_ == FlightMode::M3_NORMAL);
+        if (!start_req || !armed_) return;  // not armed: nothing to take off (the sender blocks it too)
+        const float cos_tilt = std::cos(att.roll_deg * 0.0174532925f) * std::cos(att.pitch_deg * 0.0174532925f);
+        const bool level = !att.fresh || cos_tilt >= 0.94f;  // within ~20 deg
+        if (rc_hold || active_mode_ != FlightMode::M3_NORMAL || !on_ground || in.raw_ch[2] >= 1050 ||
+            !sticks_centered || !level || kill_latched_) {
+            reason_ = ModeReason::DENY_TAKEOFF;
+            return;
+        }
+        const bool cal = alt_hold_.calibrated();
+        const float hc = alt_hold_.hover_pwm();
+        takeoff_cap_us_ = cal ? std::min(hw_.takeoff_cap_max_us, hc + hw_.takeoff_cap_above_hover_us) : hw_.takeoff_cap_uncal_us;
+        takeoff_knee_us_ = cal ? std::min(hw_.takeoff_knee_us, hc - 100.0f) : hw_.takeoff_knee_us;
+        takeoff_knee_us_ = std::clamp(takeoff_knee_us_, hw_.bf_motor_idle_pwm, takeoff_cap_us_ - 1.0f);
+        takeoff_thr_ = std::max(m3_slewed_thr_, hw_.bf_motor_idle_pwm);
+        takeoff_ground_m_ = h_m;
+        takeoff_lifted_ = false;
+        takeoff_lift_ticks_ = 0;
+        takeoff_since_lift_s_ = 0.0f;
+        takeoff_at_cap_s_ = 0.0f;
+        takeoff_alt_lost_s_ = 0.0f;
+        takeoff_above_ticks_ = 0;
+        takeoff_abort_slide_ = false;
+        takeoff_target_override_ = false;
+        alt_fail_manual_latch_ = false;   // a deliberate new take-off request lifts the latch of an earlier abort
+        alt_fail_hold_active_ = false;
+        takeoff_active_ = true;
+        reason_ = ModeReason::TAKEOFF_START;
+    }
+
     void force_disarm(ModeReason why) {
         armed_ = false;
         arm_edge_required_ = true;  // KILL / STAGE2 / tilt: ARM must go low (< 1300) before it can arm again
@@ -486,6 +655,7 @@ private:
         rc_hold_active_ = false;
         m4_resume_slew_ = false;
         hover_est_.reset();
+        takeoff_reset();
         reason_ = why;
     }
 
@@ -511,13 +681,17 @@ private:
         out.hover_est_pwm = 0;      // disarmed: no hover estimate (the estimator is reset on every non-M3-armed tick)
         out.hover_est_samples = 0;
         out.hover_from_nvs = alt_hold_.calibrated() && hover_from_nvs_;
-        out.nvs_hover_pwm = alt_hold_.calibrated()
-                                ? static_cast<uint16_t>(std::lround(alt_hold_.hover_pwm()))
-                                : 0u;
+        out.nvs_hover_pwm = persist_hover_pwm_;
         return out;
     }
 
-    void try_transition(FlightMode req, bool sticks_centered, uint8_t flags, bool alt_valid) {
+    void try_transition(FlightMode req, bool sticks_centered, uint8_t flags, bool alt_valid, bool on_ground) {
+        // M1 / M2 / M5 run AltitudeHold, which cannot work below ~0.10 m (OUT_OF_RANGE): armed on the ground they are refused
+        // (the old path was ALT_FAIL_HOLD_1S -> hover throttle on the floor for 1 s -> M3). The take-off is the way up.
+        if ((req == FlightMode::M1_HOVER || req == FlightMode::M2_CALM || req == FlightMode::M5_AUTO) && armed_ && on_ground) {
+            reason_ = ModeReason::DENY_TAKEOFF;
+            return;
+        }
         const bool more_restrictive = mode_restrictiveness_rank(req) < mode_restrictiveness_rank(active_mode_);
 
         // Entering M0 while armed is disallowed unless disarmed (don't drop out of sky on mode key!)
@@ -648,6 +822,25 @@ private:
     float prev_vy_ = 0.0f;
 
     HoverEstimator hover_est_;
+
+    // Auto take-off state (takeoff_update)
+    bool takeoff_active_ = false;
+    bool takeoff_abort_slide_ = false;      // after a timeout / abort: M3 throttle slides down at takeoff_abort_slide_us_s
+    bool takeoff_target_override_ = false;  // M1 target = takeoff_target_m until the pilot's target changes
+    int16_t takeoff_target_ref_mm_ = 500;
+    bool takeoff_lifted_ = false;
+    int takeoff_lift_ticks_ = 0;
+    int takeoff_above_ticks_ = 0;
+    float takeoff_thr_ = 1000.0f;
+    float takeoff_knee_us_ = 1400.0f;
+    float takeoff_cap_us_ = 1750.0f;
+    float takeoff_ground_m_ = 0.0f;
+    float takeoff_since_lift_s_ = 0.0f;
+    float takeoff_at_cap_s_ = 0.0f;
+    float takeoff_alt_lost_s_ = 0.0f;
+    bool prev_takeoff_flag_ = false;
+    FlightMode prev_req_mode_ = FlightMode::M0_SENSORS;
+    uint16_t persist_hover_pwm_ = 0;        // what goes to NVS: only load / explicit SET / CLEAR change it
 };
 
 } // namespace control

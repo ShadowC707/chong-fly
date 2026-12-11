@@ -879,6 +879,7 @@ static void task_control_core1(void* /*arg*/) {
         if (rc_snap.flags & kRcFlagAltGain1x)       sflags |= kStatusAltGain1x;
         if (step_out.hover_from_nvs)                sflags |= kStatusHoverFromNvs;
         if (step_out.rc_hold)                       sflags |= kStatusRcHold;
+        if (step_out.takeoff)                       sflags |= kStatusTakeoff;
         telem_pkt.status_flags = sflags;
 
         telem_pkt.hover_cal_pwm = static_cast<uint16_t>(std::lround(mode_mgr.altitude_hold().hover_pwm()));

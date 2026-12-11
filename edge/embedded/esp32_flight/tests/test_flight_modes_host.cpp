@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 #include "../include/altitude_hold.hpp"
 #include "../include/flight_modes.hpp"
@@ -30,6 +31,7 @@ struct Rig {
     float dt_s = 0.02f;        // control period handed to step() and added to t
     bool sample_valid = true;  // the altitude sample's validity
     float roll_rad = 0.0f;     // tilt seen by the altitude sample
+    float sample_ts = -1.0f;   // capture time of the altitude sample (>= 0: a 30 Hz sensor); < 0: the tick time
 
     Rig() { pin.rc_silence_ms = 0; }
 
@@ -45,12 +47,48 @@ struct Rig {
             lease.trpy_pwm[2] = 1440;
             lease.trpy_pwm[3] = 1530;
         }
-        const AltitudeSample smp{slant_m, roll_rad, 0.0f, t, sample_valid};
+        const AltitudeSample smp{slant_m, roll_rad, 0.0f, sample_ts >= 0.0f ? sample_ts : t, sample_valid};
         const ModeStepOutput o = mgr.step(pin, lease, att, smp, flow, vz_mps, t, dt_s, seq, now_us);
         ++seq;
         t += dt_s;
         return o;
     }
+};
+
+// Vertical plant for the closed-loop take-off tests: thrust ~ ((pwm - 1000) / (H - 1000))^2 (the law AltitudeHold itself assumes), motor lag
+// tau, a 30 Hz altimeter that reports the height `delay` seconds old, +-5 mm noise, a floor at the ground height. Calibrated on ONE lift-off of
+// the 06.12 log (logs/flight_2026-12-06_005201.csv, 306 us/s ramp: 0.40 s from hover to 0.15 m, 1680 us there) - a MODEL, not a measurement.
+struct Plant {
+    float H;                  // true hover throttle, us
+    float tau = 0.06f;        // motor lag, s
+    float delay = 0.06f;      // altimeter latency, s
+    float z0 = 0.058f;        // height reading on the floor (0.040 m slant + 0.018 m)
+    float z = 0.058f, v = 0.0f, thr_eff = 1000.0f;
+    std::vector<float> hist;
+    float next_sample_t = 0.0f, sample_h = 0.058f, sample_ts = 0.0f;
+    unsigned rng;
+    float peak = 0.0f;
+    explicit Plant(float hover, unsigned seed = 1, float motor_lag = 0.06f) : H(hover), tau(motor_lag), rng(seed * 2654435761u + 1u) {}
+    void advance(float thr_cmd, float t, float dt) {
+        hist.push_back(z);
+        if (t >= next_sample_t) {
+            next_sample_t += 1.0f / 30.0f;
+            const int idx = std::max(0, static_cast<int>(hist.size()) - 1 - static_cast<int>(std::lround(delay / dt)));
+            rng = rng * 1664525u + 1013904223u;
+            const float nz = static_cast<float>((rng >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+            sample_h = hist[static_cast<size_t>(idx)] + 0.010f * nz;
+            sample_ts = t;
+        }
+        thr_eff += (thr_cmd - thr_eff) * (1.0f - std::exp(-dt / tau));
+        const float u = std::max(0.0f, (thr_eff - 1000.0f) / (H - 1000.0f));
+        float a = 9.81f * (u * u - 1.0f);
+        if (z <= z0 && a < 0.0f) { a = 0.0f; v = 0.0f; z = z0; }
+        v += a * dt;
+        z += v * dt;
+        if (z < z0) { z = z0; v = std::max(0.0f, v); }
+        peak = std::max(peak, z);
+    }
+    void feed(Rig& r) const { r.slant_m = sample_h - 0.018f; r.sample_ts = sample_ts; }
 };
 
 int main() {
@@ -1200,6 +1238,473 @@ int main() {
     }
     std::printf("[PASS] 33. wifi_tx_power_qdbm = 34 (8.5 dBm), within IDF range and the requested 8.5-11 dBm\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (33/33) ===\n");
+
+    // ================= Auto take-off (TAKEOFF): tests 34-48 =================
+    auto arm_on_floor = [](Rig& r, bool calibrated_hover = false) {
+        // disarmed on the floor (slant 0.040 m -> height 0.058 m); optionally a hover calibration first; then arm in M3, throttle low
+        r.slant_m = 0.040f;
+        if (calibrated_hover) {
+            r.pin.req_mode = FlightMode::M3_NORMAL;
+            r.pin.flags = kRcFlagSetHoverPwm;
+            r.pin.hover_cal_pwm = 1613;
+            r.step(0);
+            r.pin.flags = 0;
+        }
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL && !o.takeoff);
+        return o;
+    };
+    // sender behaviour: `t` = flag for 10 frames AND req_mode = M1
+    auto press_takeoff = [](Rig& r) { r.pin.req_mode = FlightMode::M1_HOVER; r.pin.flags |= kRcFlagTakeoff; };
+
+    // 34. Closed loop: arm in M3 on the floor (NO hover calibration), take-off, hand-off to M1. Over uncertain hover throttle / motor lag:
+    //     no AltitudeHold fault, M1 reached, peak < 0.75 m (tether 0.7 m), never back to the floor, NVS untouched, target 0.40 m.
+    {
+        int runs = 0;
+        float worst_peak = 0.0f, worst_min = 9.0f, min_seed_err = 1e9f, max_seed_err = -1e9f;
+        for (float H : {1480.0f, 1546.0f, 1587.0f, 1650.0f, 1700.0f}) {
+            for (float lag : {0.04f, 0.08f}) {
+                for (unsigned seed : {1u, 2u}) {
+                    Rig r;
+                    Plant pl(H, seed, lag);
+                    arm_on_floor(r);
+                    press_takeoff(r);
+                    bool started = false, completed = false, saw_takeoff_bit = false;
+                    float t_complete = 0.0f, min_after = 9.0f;
+                    ModeStepOutput o{};
+                    for (int i = 0; i < 2250; ++i) {  // 45 s
+                        pl.feed(r);
+                        o = r.step(0);
+                        if (i == 12) r.pin.flags &= static_cast<uint8_t>(~kRcFlagTakeoff);  // the sender stops sending the flag after 10 frames
+                        pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                        assert(o.reason != ModeReason::ALT_FAIL_HOLD_1S && o.reason != ModeReason::ALT_FAIL_FALLBACK_M3);
+                        assert(o.reason != ModeReason::TAKEOFF_TIMEOUT && o.reason != ModeReason::DENY_TAKEOFF);
+                        if (o.reason == ModeReason::TAKEOFF_START) started = true;
+                        if (o.takeoff) { saw_takeoff_bit = true; assert(o.active_mode == FlightMode::M3_NORMAL && o.armed); }
+                        if (o.reason == ModeReason::TAKEOFF_COMPLETE && !completed) {
+                            completed = true;
+                            t_complete = r.t;
+                            const float seed_us = r.mgr.altitude_hold().hover_pwm();
+                            min_seed_err = std::min(min_seed_err, seed_us - H);
+                            max_seed_err = std::max(max_seed_err, seed_us - H);
+                        }
+                        if (completed && r.t > t_complete + 1.0f) min_after = std::min(min_after, pl.z);
+                        assert(o.nvs_hover_pwm == 0);  // the seed never reaches NVS
+                    }
+                    assert(started && completed && saw_takeoff_bit);
+                    assert(o.active_mode == FlightMode::M1_HOVER && o.armed && !o.takeoff && !o.alt_fail_hold);
+                    assert(o.target_height_mm == 400);
+                    assert(pl.peak < 0.75f);
+                    assert(min_after > 0.25f);
+                    worst_peak = std::max(worst_peak, pl.peak);
+                    worst_min = std::min(worst_min, min_after);
+                    ++runs;
+                }
+            }
+        }
+        std::printf("    (%d closed-loop runs: worst peak %.2f m, worst minimum %.2f m after hand-off, seed - true hover = %+.0f..%+.0f us)\n",
+                    runs, worst_peak, worst_min, min_seed_err, max_seed_err);
+        assert(std::abs(min_seed_err) < 30.0f && std::abs(max_seed_err) < 30.0f);
+    }
+    std::printf("[PASS] 34. Closed-loop take-off (hover 1480..1700 us, motor lag 40/80 ms): M1 reached, peak < 0.75 m, no fault, NVS untouched\n");
+
+    // 35. Ramp shape: fast stage to the knee, fine stage after it, ceiling 1750 without a hover_cal / min(1800, cal + 200) with one;
+    //     a plant that never lifts -> TAKEOFF_TIMEOUT after 2.5 s at the ceiling, M3, throttle slides down 300 us/s to idle.
+    {
+        for (bool cal : {false, true}) {
+            Rig r;
+            arm_on_floor(r, cal);
+            press_takeoff(r);
+            ModeStepOutput o = r.step(0);
+            r.pin.flags &= static_cast<uint8_t>(~kRcFlagTakeoff);
+            assert(o.takeoff && o.reason == ModeReason::TAKEOFF_START && o.active_mode == FlightMode::M3_NORMAL);
+            assert(o.crsf_ch[2] >= 1090 && o.crsf_ch[2] <= 1105);         // starts at motor idle: 1090 + 600 us/s * 20 ms
+            int t_knee = -1, t_cap = -1, t_timeout = -1;
+            uint16_t prev = o.crsf_ch[2], at_knee = 0;
+            for (int i = 1; i < 700 && t_timeout < 0; ++i) {                   // the altimeter sees nothing but the floor
+                o = r.step(0);
+                if (o.reason == ModeReason::TAKEOFF_TIMEOUT) { t_timeout = i; break; }
+                assert(o.takeoff && o.crsf_ch[2] >= prev);
+                const float d = static_cast<float>(o.crsf_ch[2] - prev);
+                if (o.crsf_ch[2] < 1395) assert(std::abs(d - 12.0f) <= 1.0f);                // 600 us/s * 20 ms
+                else if (o.crsf_ch[2] > 1405 && t_cap < 0) assert(std::abs(d - 1.2f) <= 1.0f);   // 60 us/s * 20 ms
+                if (t_knee < 0 && o.crsf_ch[2] >= 1395) { t_knee = i; at_knee = o.crsf_ch[2]; }
+                if (t_cap < 0 && o.crsf_ch[2] >= (cal ? 1800 : 1750) - 1) t_cap = i;
+                prev = o.crsf_ch[2];
+            }
+            assert(t_knee > 0 && t_cap > t_knee && t_timeout > t_cap);
+            assert(at_knee >= 1395 && at_knee <= 1412);
+            // the ceiling: 1750 uncalibrated; 1613 + 200 = 1813 -> min(1800, 1813) = 1800 calibrated
+            assert(prev == (cal ? 1800 : 1750) || prev == (cal ? 1799 : 1749));
+            assert(std::abs((t_timeout - t_cap) * 0.02f - 2.5f) <= 0.1f);       // 2.5 s at the ceiling
+            assert(!o.takeoff && o.active_mode == FlightMode::M3_NORMAL && o.armed);
+            // slide down: 300 us/s = 6 us per tick down to idle, M3 stays, no re-trigger while the request / flag stays up
+            uint16_t last = o.crsf_ch[2];
+            for (int i = 0; i < 200; ++i) {
+                o = r.step(0);
+                assert(!o.takeoff && o.active_mode == FlightMode::M3_NORMAL && o.armed);
+                if (last > 1095) assert(std::abs(static_cast<int>(last) - static_cast<int>(o.crsf_ch[2]) - 6) <= 1);
+                assert(o.crsf_ch[2] <= last);
+                last = o.crsf_ch[2];
+            }
+            assert(o.crsf_ch[2] <= 1000 + 0 || o.crsf_ch[2] <= 1090);
+            // a NEW request (M3 first, then M1 again = a fresh edge) starts another take-off
+            r.pin.req_mode = FlightMode::M3_NORMAL;
+            for (int i = 0; i < 3; ++i) o = r.step(0);
+            r.pin.req_mode = FlightMode::M1_HOVER;
+            o = r.step(0);
+            assert(o.takeoff && o.reason == ModeReason::TAKEOFF_START);
+        }
+    }
+    std::printf("[PASS] 35. Ramp 600 -> knee 1400 -> 60 us/s, ceiling 1750 / min(1800, cal+200), timeout 2.5 s, slide 300 us/s, re-request needs a new edge\n");
+
+    // 36. Aborts: stick, tilt > 45, pilot M3, altimeter lost > 0.3 s (0.25 s is tolerated): -> M3, throttle continues then slides, and the
+    //     latch ignores the stale M1 request in the air (calibrated NVS hover) until the pilot requests M3
+    {
+        struct Case { const char* name; ModeReason reason; };
+        const Case cases[] = {{"roll stick", ModeReason::TAKEOFF_ABORT_STICKS}, {"tilt 46 deg", ModeReason::TAKEOFF_ABORT_TILT},
+                              {"pilot M3", ModeReason::TAKEOFF_ABORT_USER}, {"altimeter lost", ModeReason::TAKEOFF_ABORT_ALT_LOST}};
+        for (const Case& c : cases) {
+            Rig r;
+            arm_on_floor(r, true);                       // stale hover calibration 1613 present (NVS-like)
+            press_takeoff(r);
+            ModeStepOutput o = r.step(0);
+            r.pin.flags &= static_cast<uint8_t>(~kRcFlagTakeoff);
+            for (int i = 0; i < 100; ++i) o = r.step(0);  // 2 s of ramp
+            assert(o.takeoff);
+            const uint16_t thr_before = o.crsf_ch[2];
+            assert(thr_before > 1150);
+            switch (&c - cases) {
+                case 0: r.pin.raw_ch[0] = 1600; break;
+                case 1: r.att.roll_deg = 46.0f; break;
+                case 2: r.pin.req_mode = FlightMode::M3_NORMAL; break;
+                case 3: r.sample_valid = false; for (int i = 0; i < 13; ++i) { o = r.step(0); assert(o.takeoff); } break;  // 0.26 s: tolerated
+            }
+            o = r.step(0);
+            if (&c - cases == 3) { assert(o.takeoff); for (int i = 0; i < 4; ++i) o = r.step(0); }   // 0.34 s: aborts
+            if (!(!o.takeoff && o.reason == c.reason && o.active_mode == FlightMode::M3_NORMAL && o.armed)) std::printf("case %s: takeoff=%d reason=%d mode=%d armed=%d\n", c.name, o.takeoff, (int)o.reason, (int)o.active_mode, o.armed);
+            assert(!o.takeoff && o.reason == c.reason && o.active_mode == FlightMode::M3_NORMAL && o.armed);
+            assert(o.crsf_ch[2] >= thr_before - 12 && o.crsf_ch[2] <= thr_before + 12);   // bumpless: continues from the ramp value
+            // restore a calm pilot, but keep the M1 request (the sender still says M1) and lift the craft to 0.5 m
+            r.pin.raw_ch[0] = 1500; r.att.roll_deg = 0.0f; r.sample_valid = true; r.slant_m = 0.482f;
+            // case 2: the pilot's own request stays M3 (it IS the acknowledgement); the others keep the sender's stale M1 request
+            uint16_t last = o.crsf_ch[2];
+            for (int i = 0; i < 40; ++i) {
+                o = r.step(0);
+                assert(o.active_mode == FlightMode::M3_NORMAL);          // M1 is NOT re-engaged by the stale request
+                assert(o.crsf_ch[2] <= last && o.crsf_ch[2] >= last - 7); // gentle slide (300 us/s), not the 1200 us/s M3 slew
+                last = o.crsf_ch[2];
+            }
+            r.pin.req_mode = FlightMode::M3_NORMAL;                      // the pilot acknowledges with M3 ...
+            for (int i = 0; i < 3; ++i) { o = r.step(0); assert(o.active_mode == FlightMode::M3_NORMAL); }
+            r.pin.req_mode = FlightMode::M1_HOVER;                       // ... and may then ask for M1 again (airborne, calibrated)
+            o = r.step(0); o = r.step(0);
+            assert(o.active_mode == FlightMode::M1_HOVER);
+        }
+    }
+    std::printf("[PASS] 36. Abort by stick / tilt 46 / pilot M3 / altimeter lost -> M3, bumpless, gentle slide, stale M1 request ignored until M3\n");
+
+    // 37. KILL, tilt > 60 deg, ARM low, STAGE1 and STAGE2 during the ramp
+    {
+        { Rig r; arm_on_floor(r); press_takeoff(r); ModeStepOutput o = r.step(0); r.pin.flags = 0;
+          for (int i = 0; i < 50; ++i) o = r.step(0);
+          assert(o.takeoff);
+          r.pin.flags = kRcFlagKill; o = r.step(0);
+          assert(!o.armed && o.kill_latched && !o.takeoff && o.crsf_ch[2] == 1000 && o.reason == ModeReason::KILL_SWITCH); }
+        { Rig r; arm_on_floor(r); press_takeoff(r); ModeStepOutput o = r.step(0); r.pin.flags = 0;
+          for (int i = 0; i < 50; ++i) o = r.step(0);
+          r.att.pitch_deg = -61.0f; o = r.step(0);
+          assert(!o.armed && o.kill_latched && !o.takeoff && o.reason == ModeReason::TILT_OVER_60_DISARM); }
+        { Rig r; arm_on_floor(r); press_takeoff(r); ModeStepOutput o = r.step(0); r.pin.flags = 0;
+          for (int i = 0; i < 50; ++i) o = r.step(0);
+          r.pin.raw_ch[4] = 1000; o = r.step(0);                  // ARM low
+          assert(!o.armed && !o.takeoff && o.crsf_ch[2] == 1000);
+          r.pin.raw_ch[4] = 1900; o = r.step(0); o = r.step(0);
+          assert(o.armed && !o.takeoff); }                        // plain re-arm in M3, no take-off by itself
+        { Rig r; arm_on_floor(r); press_takeoff(r); ModeStepOutput o = r.step(0); r.pin.flags = 0;
+          for (int i = 0; i < 100; ++i) o = r.step(0);
+          const uint16_t thr0 = o.crsf_ch[2];
+          o = r.step(300);                                          // STAGE1
+          assert(o.armed && o.rc_hold && !o.takeoff && o.reason == ModeReason::TAKEOFF_ABORT_RC_HOLD && o.active_mode == FlightMode::M3_NORMAL);
+          assert(o.crsf_ch[2] < thr0 && o.crsf_ch[2] >= thr0 - 8);  // STAGE1 slides the current throttle down 150 us/s
+          for (int i = 0; i < 5; ++i) o = r.step(300);
+          assert(o.crsf_ch[2] < thr0 - 10 && o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500);
+          o = r.step(801);                                          // STAGE2
+          assert(!o.armed && o.reason == ModeReason::LINK_LOSS_DISARM && !o.kill_latched && !o.takeoff); }
+    }
+    std::printf("[PASS] 37. KILL / tilt > 60 / ARM low / STAGE1 (slides from the ramp value) / STAGE2 handled during the ramp\n");
+
+    // 38. Refusals: nothing starts (DENY_TAKEOFF, throttle stays idle) when the craft is in the air, the throttle stick is up, sticks are off
+    //     centre, tilted > 20 deg, RC is degraded, or KILL is latched; a flag held from before arming does not start one either
+    {
+        struct Case { const char* name; };
+        for (int c = 0; c < 6; ++c) {
+            Rig r;
+            if (c == 5) { r.pin.flags = kRcFlagTakeoff; r.step(0); }   // flag already high while disarmed: the edge is spent
+            arm_on_floor(r);
+            switch (c) {
+                case 0: r.slant_m = 0.482f; break;                      // 0.50 m: not on the floor
+                case 1: r.pin.raw_ch[2] = 1200; break;
+                case 2: r.pin.raw_ch[3] = 1600; break;
+                case 3: r.att.pitch_deg = 25.0f; break;
+                case 4: r.sample_valid = false; break;                  // no altimeter reading at all
+                default: break;
+            }
+            if (c != 5) press_takeoff(r);
+            ModeStepOutput o = r.step(0);
+            for (int i = 0; i < 10; ++i) { o = r.step(0); assert(!o.takeoff); assert(o.crsf_ch[2] <= 1000 + (c == 1 ? 250 : 0)); }
+            // in the air (case 0) the flag is refused by the take-off and the M1 request by the existing no-hover-cal rule (that one speaks last)
+            if (c != 5 && c != 4) assert(o.reason == ModeReason::DENY_TAKEOFF || (c == 0 && o.reason == ModeReason::DENY_NO_HOVER_CAL));
+            assert(o.active_mode == FlightMode::M3_NORMAL);
+            if (c == 0 || c == 2 || c == 3) assert(o.crsf_ch[2] == 1000 || c == 1);
+        }
+        // not armed: the flag does nothing, and does not arm
+        Rig r; r.slant_m = 0.040f; r.pin.req_mode = FlightMode::M3_NORMAL; r.step(0);
+        press_takeoff(r);
+        ModeStepOutput o = r.step(0); o = r.step(0);
+        assert(!o.armed && !o.takeoff && o.crsf_ch[2] == 1000);
+    }
+    std::printf("[PASS] 38. Take-off refused (DENY_TAKEOFF) in the air / throttle up / sticks / tilt / no altimeter / stale flag; not armed -> nothing\n");
+
+    // 39. The M1 request from the floor (path a) starts the take-off WITHOUT the flag, needs no hover calibration, and replaces the
+    //     old ALT_FAIL_HOLD path; M2 / M5 requests from the floor are refused; arming IN M1/M2 on the floor is refused (calibrated)
+    {
+        Rig r;
+        arm_on_floor(r);
+        r.pin.req_mode = FlightMode::M1_HOVER;
+        ModeStepOutput o = r.step(0);
+        assert(o.takeoff && o.reason == ModeReason::TAKEOFF_START && o.active_mode == FlightMode::M3_NORMAL);
+        Rig r2;
+        arm_on_floor(r2, true);                       // calibrated
+        r2.pin.req_mode = FlightMode::M2_CALM;
+        o = r2.step(0);
+        for (int i = 0; i < 100; ++i) { o = r2.step(0); assert(o.active_mode == FlightMode::M3_NORMAL && !o.takeoff && !o.alt_fail_hold); assert(o.crsf_ch[2] == 1000); }
+        assert(o.reason == ModeReason::DENY_TAKEOFF);
+        // arm in M1 on the floor with a calibration: refused, motors stay at 1000
+        Rig r3;
+        r3.slant_m = 0.040f;
+        r3.pin.req_mode = FlightMode::M3_NORMAL; r3.pin.flags = kRcFlagSetHoverPwm; r3.pin.hover_cal_pwm = 1300; r3.step(0);
+        r3.pin.flags = 0; r3.pin.req_mode = FlightMode::M1_HOVER; r3.step(0);
+        assert(r3.step(0).active_mode == FlightMode::M1_HOVER);
+        r3.pin.raw_ch[4] = 1900; r3.pin.raw_ch[2] = 1000;
+        for (int i = 0; i < 20; ++i) { o = r3.step(0); assert(!o.armed && o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000); }
+        assert(o.reason == ModeReason::DENY_TAKEOFF);
+        r3.slant_m = 0.482f;                             // the same switch in the air still arms (unchanged behaviour)
+        o = r3.step(0); o = r3.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M1_HOVER);
+    }
+    std::printf("[PASS] 39. M1 request from the floor starts the take-off (no flag, no hover_cal); M2/M5 and arm-in-M1 on the floor are refused\n");
+
+    // 40. Hand-off details: AltitudeHold seeded with (throttle - 30) in RAM, calibrated flag, NVS value untouched (stale 1613 stays the
+    //     persisted value, an uncalibrated craft persists 0), a SET_HOVER during the ramp is ignored, the target is 0.40 m until the pilot's
+    //     target moves by >= 30 mm
+    {
+        for (bool cal : {false, true}) {
+            Rig r;
+            Plant pl(1587.0f);
+            arm_on_floor(r, cal);
+            press_takeoff(r);
+            ModeStepOutput o{};
+            bool done = false, ignored_set_hover = false;
+            uint16_t thr_at_handoff = 0;
+            for (int i = 0; i < 1200 && !done; ++i) {
+                pl.feed(r);
+                if (i == 5) r.pin.flags = kRcFlagSetHoverPwm, r.pin.hover_cal_pwm = 1500;  // mid-ramp (the take-off flag is gone)
+                if (i == 6) r.pin.flags = 0;
+                o = r.step(0);
+                pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                if (i == 5 || i == 6) { assert(o.takeoff); ignored_set_hover = true; }
+                if (o.reason == ModeReason::TAKEOFF_COMPLETE) { done = true; thr_at_handoff = o.crsf_ch[2]; }
+            }
+            assert(done && ignored_set_hover);
+            assert(o.active_mode == FlightMode::M1_HOVER && o.prev_mode == FlightMode::M3_NORMAL);
+            assert(o.nvs_hover_pwm == (cal ? 1613 : 0));                      // the ramp-time SET_HOVER 1500 was ignored, the seed is RAM only
+            assert(o.target_height_mm == 400);
+            (void)thr_at_handoff;
+            // the pilot moves the target: 500 (unchanged) keeps 400, 540 (+40 mm) takes over
+            for (int i = 0; i < 10; ++i) { pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s); assert(o.target_height_mm == 400); }
+            r.pin.target_alt_mm = 540;
+            pl.feed(r); o = r.step(0);
+            assert(o.target_height_mm == 540);
+            r.pin.target_alt_mm = 500;
+            pl.feed(r); o = r.step(0);
+            assert(o.target_height_mm == 500);                                // the override is gone for good
+            // an explicit CLEAR still clears the persisted value after the flight
+            r.pin.raw_ch[4] = 1000; o = r.step(0);                             // disarm
+            r.pin.flags = kRcFlagClearHoverPwm; o = r.step(0);
+            assert(o.nvs_hover_pwm == 0);
+        }
+    }
+    std::printf("[PASS] 40. Hand-off: seed in RAM only (NVS value kept / 0), SET_HOVER ignored during the ramp, target 0.40 m until the pilot moves it\n");
+
+    // 41. Lift-off hold: after the height rises 0.02 m above the floor the throttle is held 0.7 s, then the fine ramp resumes
+    {
+        Rig r;
+        arm_on_floor(r);
+        press_takeoff(r);
+        ModeStepOutput o = r.step(0);
+        r.pin.flags = 0;
+        int lifted_at = -1;
+        std::vector<uint16_t> thr;
+        for (int i = 1; i < 260; ++i) {
+            if (i == 80) r.slant_m = 0.040f + 0.030f;       // the craft rose 30 mm (ground effect stall) and stays there
+            o = r.step(0);
+            thr.push_back(o.crsf_ch[2]);
+            if (lifted_at < 0 && i >= 80 && thr.size() >= 2 && thr[thr.size() - 1] == thr[thr.size() - 2]) lifted_at = i;
+            assert(o.takeoff);
+        }
+        assert(lifted_at >= 80 && lifted_at <= 84);
+        const size_t k = static_cast<size_t>(lifted_at - 1);      // thr[k] is the value from `lifted_at`
+        for (size_t j = k; j < k + 33; ++j) assert(thr[j] == thr[k]);        // 0.7 s = 35 ticks flat
+        assert(thr[k + 45] > thr[k]);                                          // then it climbs again (fine ramp)
+        assert(std::abs((thr[k + 45] - thr[k + 36]) - 9 * 1.2f) <= 3.0f);      // 60 us/s
+    }
+    std::printf("[PASS] 41. Lift-off detected at +0.02 m: throttle held 0.7 s, fine ramp resumes\n");
+
+    // 42. Contract with the sender: the THROTTLE channel is not an abort criterion. The rate-mode sender sends the ramp value back to the ESP
+    //     while TAKEOFF runs (it follows the ESP throttle), and a stick-throttle sender may sit anywhere: neither aborts the take-off
+    {
+        for (int variant = 0; variant < 3; ++variant) {
+            Rig r;
+            Plant pl(1587.0f, 3);
+            arm_on_floor(r);
+            press_takeoff(r);
+            ModeStepOutput o{};
+            bool completed = false;
+            for (int i = 0; i < 1500 && !completed; ++i) {
+                pl.feed(r);
+                o = r.step(0);
+                if (i == 12) r.pin.flags &= static_cast<uint8_t>(~kRcFlagTakeoff);
+                if (o.takeoff) {
+                    if (variant == 0) r.pin.raw_ch[2] = o.crsf_ch[2];          // follows the ESP (rate mode)
+                    else if (variant == 1) r.pin.raw_ch[2] = 2000;              // stick fully up
+                    else r.pin.raw_ch[2] = 1000;                                // stick down
+                }
+                pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                assert(o.reason != ModeReason::TAKEOFF_ABORT_STICKS && o.reason != ModeReason::TAKEOFF_ABORT_USER);
+                assert(o.reason != ModeReason::TAKEOFF_TIMEOUT && o.reason != ModeReason::DENY_TAKEOFF);
+                if (o.reason == ModeReason::TAKEOFF_COMPLETE) completed = true;
+            }
+            assert(completed && o.active_mode == FlightMode::M1_HOVER && o.armed && pl.peak < 0.75f);
+        }
+    }
+    std::printf("[PASS] 42. Throttle channel (following the ESP / 2000 / 1000) during TAKEOFF never aborts it; only roll/pitch/yaw, M3 request, tilt, KILL do\n");
+
+    // 43. Start rules: STAGE1 refuses a start; a flag that rises while DISARMED does not start anything once armed (also when ARM rises in the same
+    //     tick); the flag needs the M1 request (flag with M3 = DENY_TAKEOFF); the flag works when M1 was already requested before (path b)
+    {
+        { Rig r; arm_on_floor(r); press_takeoff(r); ModeStepOutput o = r.step(300);                  // STAGE1 on the start tick
+          assert(!o.takeoff && o.armed && o.rc_hold);
+          r.pin.flags = 0;
+          for (int i = 0; i < 10; ++i) { o = r.step(0); assert(!o.takeoff && o.crsf_ch[2] == 1000); } }
+        { Rig r; r.slant_m = 0.040f; r.pin.req_mode = FlightMode::M3_NORMAL; r.step(0);                  // disarmed: flag + M1 request + ARM in one tick
+          press_takeoff(r); r.pin.raw_ch[4] = 1900; r.pin.raw_ch[2] = 1000;
+          ModeStepOutput o{};
+          for (int i = 0; i < 12; ++i) { o = r.step(0); if (i == 1) r.pin.flags = 0; assert(!o.takeoff); assert(o.crsf_ch[2] == 1000 || !o.armed); }
+          assert(o.armed && !o.takeoff && o.crsf_ch[2] == 1000); }
+        { Rig r; arm_on_floor(r); r.pin.flags |= kRcFlagTakeoff;                                         // flag with the M3 request still standing
+          ModeStepOutput o = r.step(0);
+          assert(!o.takeoff && o.reason == ModeReason::DENY_TAKEOFF && o.crsf_ch[2] == 1000);
+          for (int i = 0; i < 5; ++i) { o = r.step(0); assert(!o.takeoff); } }
+        { Rig r; r.slant_m = 0.040f; r.pin.req_mode = FlightMode::M3_NORMAL; r.step(0); r.step(0);
+          r.pin.req_mode = FlightMode::M1_HOVER; r.step(0); r.step(0);                                      // M1 requested while disarmed (no calibration: stays M3)
+          r.pin.raw_ch[4] = 1900; r.pin.raw_ch[2] = 1000;
+          ModeStepOutput o{};
+          for (int i = 0; i < 5; ++i) { o = r.step(0); assert(o.armed && !o.takeoff && o.active_mode == FlightMode::M3_NORMAL); }
+          r.pin.flags = kRcFlagTakeoff;                                                                   // path b
+          o = r.step(0);
+          assert(o.takeoff && o.reason == ModeReason::TAKEOFF_START); }
+    }
+    std::printf("[PASS] 43. Start: not in STAGE1, not by a flag that rose while disarmed, flag needs the M1 request, flag works with M1 already requested\n");
+
+    // 44. Noise tolerance: the hand-off needs 3 CONSECUTIVE ticks >= 0.15 m (1-2 tick spikes do not count); an altimeter outage is counted per
+    //     outage (0.26 s, valid, 0.26 s again is fine), not summed
+    {
+        Rig r;
+        arm_on_floor(r);
+        press_takeoff(r);
+        ModeStepOutput o = r.step(0);
+        r.pin.flags = 0;
+        for (int i = 0; i < 40; ++i) o = r.step(0);
+        assert(o.takeoff);
+        for (int rep = 0; rep < 2; ++rep) {                                            // 2-tick spikes, twice, with a floor reading between
+            r.slant_m = 0.140f; o = r.step(0); assert(o.takeoff); o = r.step(0); assert(o.takeoff);
+            r.slant_m = 0.040f; o = r.step(0); assert(o.takeoff);
+        }
+        r.slant_m = 0.140f;
+        o = r.step(0); assert(o.takeoff && o.reason != ModeReason::TAKEOFF_COMPLETE);
+        o = r.step(0); assert(o.takeoff && o.reason != ModeReason::TAKEOFF_COMPLETE);
+        o = r.step(0);                                                                  // the third consecutive tick
+        assert(!o.takeoff && o.reason == ModeReason::TAKEOFF_COMPLETE && o.active_mode == FlightMode::M1_HOVER);
+
+        Rig q;
+        arm_on_floor(q);
+        press_takeoff(q);
+        o = q.step(0);
+        q.pin.flags = 0;
+        for (int i = 0; i < 40; ++i) o = q.step(0);
+        for (int rep = 0; rep < 3; ++rep) {                                            // 3 x 0.20 s outage = 0.60 s in total, never > 0.3 s at once
+            q.sample_valid = false;
+            for (int i = 0; i < 10; ++i) { o = q.step(0); assert(o.takeoff); }
+            q.sample_valid = true;
+            for (int i = 0; i < 25; ++i) { o = q.step(0); assert(o.takeoff); }
+        }
+    }
+    std::printf("[PASS] 44. Hand-off needs 3 consecutive ticks; altimeter-outage timer counts one outage at a time\n");
+
+    // 45. The hand-off clears a LATCHED AltitudeHold fault: flew M1, lost the altimeter (ALT_FAIL -> M3), never disarmed, lowered to the floor,
+    //     a new take-off must give a working M1 (no immediate ALT_FAIL)
+    {
+        Rig r;
+        Plant pl(1587.0f, 5);
+        arm_on_floor(r, true);                           // hover_cal 1613
+        r.slant_m = 0.482f; r.pin.req_mode = FlightMode::M1_HOVER;
+        ModeStepOutput o{};
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        assert(o.active_mode == FlightMode::M1_HOVER);
+        r.sample_valid = false;                           // altimeter lost in the air: ALT_FAIL_HOLD_1S -> M3
+        for (int i = 0; i < 120 && o.active_mode == FlightMode::M1_HOVER; ++i) o = r.step(0);
+        for (int i = 0; i < 70; ++i) o = r.step(0);
+        assert(o.active_mode == FlightMode::M3_NORMAL && o.alt_fail_manual_latch);
+        r.sample_valid = true; r.slant_m = 0.040f;       // back on the floor, still armed
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        for (int i = 0; i < 100; ++i) o = r.step(0);     // the slide / M3 settle, throttle stick low
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        r.pin.req_mode = FlightMode::M1_HOVER;           // a fresh M1 request from the floor = take-off
+        pl.z = pl.z0; pl.thr_eff = 1000.0f;
+        bool completed = false;
+        for (int i = 0; i < 1500 && !completed; ++i) {
+            pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            assert(o.reason != ModeReason::TAKEOFF_TIMEOUT);
+            if (o.reason == ModeReason::TAKEOFF_COMPLETE) completed = true;
+        }
+        assert(completed);
+        for (int i = 0; i < 250; ++i) {                  // 5 s of M1 in the air: no fault, still M1
+            pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            assert(o.active_mode == FlightMode::M1_HOVER && !o.alt_fail_hold && o.reason != ModeReason::ALT_FAIL_HOLD_1S);
+        }
+    }
+    std::printf("[PASS] 45. Hand-off after an earlier ALT_FAIL (armed throughout): AltitudeHold fault cleared, M1 works\n");
+
+    // 46. During the ramp roll / pitch / yaw go out at exactly 1500 even when the sticks sit inside the abort threshold (+-45 us)
+    {
+        Rig r;
+        arm_on_floor(r);
+        press_takeoff(r);
+        ModeStepOutput o = r.step(0);
+        r.pin.flags = 0;
+        r.pin.raw_ch[0] = 1530; r.pin.raw_ch[1] = 1470; r.pin.raw_ch[3] = 1540;
+        for (int i = 0; i < 30; ++i) {
+            o = r.step(0);
+            assert(o.takeoff && o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500);
+        }
+    }
+    std::printf("[PASS] 46. TAKEOFF outputs roll/pitch/yaw = 1500 whatever the (small) stick offsets\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (46/46) ===\n");
     return 0;
 }

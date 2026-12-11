@@ -68,6 +68,30 @@ struct FlightHardwareConfig {
     uint16_t bf_aux2_angle_pwm = 1900;  // Pure BOXANGLE (900..2100), outside BOXHORIZON (1300..1700)!
     float m3_throttle_slew_us_per_s = 1200.0f; // Manual M3 throttle slew limit (0.83 s full scale)
 
+    // Auto take-off (flight_modes.hpp, TAKEOFF). Armed M3 on the ground -> throttle ramp -> AltitudeHold (M1, target 0.40 m).
+    // The numbers come from the 06.12 tether flight (logs/flight_2026-12-06_005201.csv) and a plant model calibrated on ONE of its
+    // lift-offs; they are NOT flight-proven. Why two ramp stages: a single 600 us/s ramp to the ceiling reaches 0.15 m ~200 us above
+    // hover and AltitudeHold (0.5x gain, 150 us/s slew) cannot catch it in the model (peak ~2 m, faults); a slow final approach
+    // leaves the throttle at lift-off only ~30 us above hover, which is what the seed needs (AltitudeHold cannot correct a hover
+    // error of ~30 us at 0.5x gain: too low -> it sinks to the floor, 60 us too high -> it settles ~1.2 m).
+    float takeoff_ramp_us_s = 600.0f;        // fast stage, up to the knee
+    float takeoff_knee_us = 1400.0f;         // end of the fast stage (min(this, hover_cal - 100) when a hover_cal is valid)
+    float takeoff_fine_ramp_us_s = 60.0f;    // slow stage from the knee until lift-off
+    float takeoff_cap_uncal_us = 1750.0f;    // throttle ceiling without a valid hover_cal
+    float takeoff_cap_max_us = 1800.0f;      // ceiling with a valid hover_cal: min(this, hover_cal + takeoff_cap_above_hover_us)
+    float takeoff_cap_above_hover_us = 200.0f;
+    float takeoff_cap_dwell_s = 2.5f;        // time at the ceiling without a valid height >= handoff -> TAKEOFF_TIMEOUT
+    float takeoff_ground_m = 0.10f;          // "on the ground": valid altimeter height below this
+    float takeoff_liftoff_dh_m = 0.02f;      // lift-off = height this far above the ground reference (2 ticks)
+    float takeoff_hold_s = 0.7f;             // throttle held after lift-off (the fine ramp resumes if 0.15 m is not reached)
+    float takeoff_handoff_m = 0.15f;         // valid height at which AltitudeHold takes over (3 ticks)
+    float takeoff_target_m = 0.40f;          // M1 target after the take-off (until the pilot's target changes)
+    float takeoff_seed_margin_us = 30.0f;    // AltitudeHold hover_pwm seed = throttle at hand-off - this
+    float takeoff_alt_lost_s = 0.3f;         // altimeter invalid this long during the ramp -> TAKEOFF_ABORT_ALT_LOST
+    float takeoff_abort_tilt_deg = 45.0f;
+    float takeoff_abort_slide_us_s = 300.0f; // throttle slide-down after a timeout / abort (down to motor idle)
+    float takeoff_target_release_mm = 30.0f; // the pilot's target must differ this much from the one at hand-off to take over
+
     // VL53L0X (I2C0)
     int l0x_sda_pin = 9;
     int l0x_scl_pin = 8;
@@ -95,6 +119,16 @@ struct FlightHardwareConfig {
 };
 
 constexpr FlightHardwareConfig kDefaultFlightConfig{};
+
+static_assert(kDefaultFlightConfig.takeoff_knee_us < kDefaultFlightConfig.takeoff_cap_uncal_us &&
+                  kDefaultFlightConfig.takeoff_cap_uncal_us <= kDefaultFlightConfig.takeoff_cap_max_us &&
+                  kDefaultFlightConfig.takeoff_cap_max_us <= 1900.0f,
+              "takeoff: knee < ceiling <= 1900 us");
+static_assert(kDefaultFlightConfig.takeoff_fine_ramp_us_s > 0.0f &&
+                  kDefaultFlightConfig.takeoff_fine_ramp_us_s <= kDefaultFlightConfig.takeoff_ramp_us_s,
+              "takeoff: the fine ramp is the slower one");
+static_assert(kDefaultFlightConfig.takeoff_ground_m < kDefaultFlightConfig.takeoff_handoff_m,
+              "takeoff: hand-off height must be above the 'on the ground' threshold");
 
 static_assert(kDefaultFlightConfig.wifi_tx_power_qdbm >= 8 && kDefaultFlightConfig.wifi_tx_power_qdbm <= 84,
               "esp_wifi_set_max_tx_power(): 0.25 dBm units, valid range [8, 84]");
