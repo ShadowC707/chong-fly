@@ -22,7 +22,8 @@ from .manual_input import ManualInput
 from .recording import SCHEMA, plain
 from .scenes import SCENES, make_environment
 from .body import visual_contract
-from .controllers import OVERLAY_PROFILES, install
+from edge.mvp_profile import build_mvp_system
+from .controllers import OVERLAY_PROFILES
 from .contacts import contact_and_clearance,step_with_contact
 from .profiles import PROFILE_ROLES, profile_config
 from .live_view import live_view
@@ -79,9 +80,9 @@ class DemoRunner:
         self.generation += 1
         # Deterministic headless runs; the server supplies a random run_id.
         self.session_id = f'{self.run_id}-{self.generation}'
-        self.system = build_system(replace(self.base_config, session_id=self.session_id, seed=self.seed))
-        if self.controller_mode in OVERLAY_PROFILES:
-            self.system=install(self.system, profile=self.controller_mode)
+        # Same assembly the Pi runner uses (edge/mvp_profile.py): pinned system, then the coordinator overlay.
+        self.system = build_mvp_system(session_id=self.session_id, controller_mode=self.controller_mode,
+                                       seed=self.seed, base_config=self.base_config)
         self.receiver = SessionReceiver()
         self.receiver.reset(session_id=self.session_id, now_s=0.)
         self.env = make_environment(self.scene,seed=self.seed,start=self.start,options=self.scene_options,
