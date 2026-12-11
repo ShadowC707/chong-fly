@@ -278,12 +278,13 @@ public:
             m4_resume_slew_ = false;
             takeoff_reset();
         } else if (!armed_ && !arm_edge_required_) {
-            // Rising ARM: require low throttle stick in manual modes, or valid altimeter in M1/M2
-            if (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM) {
+            // Rising ARM: require low throttle stick in manual modes, or valid altimeter in M1/M2/M5 (all three run AltitudeHold)
+            if (active_mode_ == FlightMode::M1_HOVER || active_mode_ == FlightMode::M2_CALM || active_mode_ == FlightMode::M5_AUTO) {
                 if (alt_hold_.calibrated() && alt_sample.valid && in.raw_ch[2] < 1050) {
                     if (on_ground) {
-                        // Armed in M1/M2 on the floor the altimeter is out of AltitudeHold's range: it would hold the hover
-                        // throttle for 1 s (ALT_FAIL_HOLD_1S) on the ground. Arm in M3 and use the take-off instead.
+                        // Armed in M1/M2/M5 on the floor the altimeter is out of AltitudeHold's range: it would hold the hover
+                        // throttle for 1 s (ALT_FAIL_HOLD_1S) on the ground (M5 without a lease falls back to M2 in the same step).
+                        // Arm in M3 and use the take-off instead.
                         reason_ = ModeReason::DENY_TAKEOFF;
                     } else {
                         armed_ = true;

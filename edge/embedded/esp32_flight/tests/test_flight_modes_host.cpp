@@ -1496,8 +1496,21 @@ int main() {
         r3.slant_m = 0.482f;                             // the same switch in the air still arms (unchanged behaviour)
         o = r3.step(0); o = r3.step(0);
         assert(o.armed && o.active_mode == FlightMode::M1_HOVER);
+        // the same for M5: a disarmed craft may sit in M5 (the mode survives KILL / disarm; the sender keeps the request), and an arm
+        // there on the floor with no lease would run AltitudeHold on the floor (ALT_FAIL_HOLD_1S: hover throttle for 1 s)
+        Rig r4;
+        r4.slant_m = 0.040f;
+        r4.pin.req_mode = FlightMode::M3_NORMAL; r4.pin.flags = kRcFlagSetHoverPwm; r4.pin.hover_cal_pwm = 1300; r4.step(0);
+        r4.pin.flags = kRcFlagEnableAuto; r4.pin.req_mode = FlightMode::M5_AUTO; r4.step(0);
+        assert(r4.step(0).active_mode == FlightMode::M5_AUTO);
+        r4.pin.raw_ch[4] = 1900; r4.pin.raw_ch[2] = 1000;
+        for (int i = 0; i < 20; ++i) { o = r4.step(0); assert(!o.armed && o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000 && !o.alt_fail_hold); }
+        assert(o.reason == ModeReason::DENY_TAKEOFF);
+        r4.slant_m = 0.482f;                             // in the air it arms as before (a mid-air re-arm after a failsafe is not blocked)
+        o = r4.step(0); o = r4.step(0);
+        assert(o.armed);
     }
-    std::printf("[PASS] 39. M1 request from the floor starts the take-off (no flag, no hover_cal); M2/M5 and arm-in-M1 on the floor are refused\n");
+    std::printf("[PASS] 39. M1 request from the floor starts the take-off (no flag, no hover_cal); M2/M5 and arm-in-M1/M5 on the floor are refused\n");
 
     // 40. Hand-off details: AltitudeHold seeded with (throttle - 30) in RAM, calibrated flag, NVS value untouched (stale 1613 stays the
     //     persisted value, an uncalibrated craft persists 0), a SET_HOVER during the ramp is ignored, the target is 0.40 m until the pilot's
