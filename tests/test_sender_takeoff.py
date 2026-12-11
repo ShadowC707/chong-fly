@@ -244,11 +244,14 @@ def test_t_key_is_refused_and_nothing_is_sent(case: str, tmp_path: Path) -> None
 @linux_only
 def test_kill_right_after_t_cancels_the_remaining_flag_frames(tmp_path: Path) -> None:
     esp = TakeoffEsp(ramp_ticks=500)
-    timeline = [*ARM_SEQ, (0.90, "key", b"t"), (0.93, "key", b" ")]
-    pkts = _run(timeline, 2.0, tmp_path, ["--throttle-rate"], esp=esp)
-    late = [p for p in pkts if p.t > 0.98]
-    assert late and all(p.flags & sender.RC_FLAG_KILL and not p.flags & sender.RC_FLAG_TAKEOFF for p in late)
-    assert all(p.thr == 1000 and p.aux1 == 1000 for p in late)
+    timeline = [*ARM_SEQ, (0.90, "key", b"t"), (0.93, "key", b" "),
+                (1.05, "js", js_axis(AX_THR, 32767)), (1.10, "key", b"r")]      # KILL, then the pilot resets it (stick down, [r])
+    pkts = _run(timeline, 2.4, tmp_path, ["--throttle-rate"], esp=esp)
+    killed = [p for p in pkts if 0.98 < p.t < 1.08]
+    assert killed and all(p.flags & sender.RC_FLAG_KILL and not p.flags & sender.RC_FLAG_TAKEOFF for p in killed)
+    assert all(p.thr == 1000 and p.aux1 == 1000 for p in killed)
+    after_reset = [p for p in pkts if p.t > 1.13]                                # the frames that were still pending would go out right here
+    assert after_reset and not [p for p in after_reset if p.flags & (sender.RC_FLAG_TAKEOFF | sender.RC_FLAG_KILL)]   # no leftover frames resume
 
 
 @linux_only
@@ -266,6 +269,7 @@ def test_an_abort_returns_the_request_to_m3_once_and_a_new_t_needs_a_low_throttl
     assert esp.aborts and esp.aborts[0] == "TAKEOFF_ABORT_STICKS"
     assert at(pkts, 1.55).req == 1                                              # before: still M1
     assert at(pkts, 1.55).thr > 1200                                            # the throttle target followed the ramp
+    assert at(pkts, 1.9).thr > 1200                                             # ... and a STICK abort keeps it: the pilot takes over at that throttle
     for t0 in (1.9, 2.5, 3.5, 4.5):                                             # the abort reason stays in telemetry: edge only, no flapping
         assert at(pkts, t0).req == 3
     assert not [p for p in pkts if 1.9 < p.t < 4.6 and p.flags & sender.RC_FLAG_TAKEOFF]   # the key at 2.0 s sent nothing
@@ -275,6 +279,21 @@ def test_an_abort_returns_the_request_to_m3_once_and_a_new_t_needs_a_low_throttl
     assert len(_flagged(pkts)) == 2 * sender.TAKEOFF_FLAG_FRAMES
     hud = out.read_bytes().decode(errors="replace")
     assert "TAKEOFF ABORTED by the roll/pitch/yaw stick" in hud and "t refused: throttle" in hud
+
+
+@linux_only
+@pytest.mark.parametrize("why,target_goes_to_1000", [("TAKEOFF_TIMEOUT", True), ("TAKEOFF_ABORT_ALT_LOST", True),
+                                                    ("TAKEOFF_ABORT_TILT", True), ("TAKEOFF_ABORT_USER", False),
+                                                    ("TAKEOFF_ABORT_STICKS", False)])
+def test_emergency_aborts_put_the_rate_target_to_1000_so_the_esp_slide_is_not_cancelled(why: str, target_goes_to_1000: bool, tmp_path: Path) -> None:
+    esp = TakeoffEsp(ramp_ticks=2000)
+    timeline = [*ARM_SEQ, (0.90, "key", b"t"), (1.60, "call", lambda: esp.abort(why))]
+    pkts = _run(timeline, 2.6, tmp_path, ["--throttle-rate"], esp=esp)
+    assert at(pkts, 1.55).thr > 1200                                            # followed the ramp
+    if target_goes_to_1000:
+        assert at(pkts, 1.9).thr == 1000                                        # the held value would have cancelled the ESP's slide-down
+    else:
+        assert at(pkts, 1.9).thr > 1200                                         # synced and kept: manual takeover at that throttle
 
 
 @linux_only
@@ -297,8 +316,9 @@ def test_btn_takeoff_button_does_what_the_t_key_does(tmp_path: Path) -> None:
     pkts = _run(timeline, 3.0, tmp_path, ["--throttle-rate", "--btn-takeoff", "7"], esp=esp)
     fl = _flagged(pkts)
     assert len(fl) == sender.TAKEOFF_FLAG_FRAMES and all(p.req == 1 for p in fl) and esp.starts == 1 and esp.completes == 1
-    # without --btn-takeoff the same button does nothing
+    # without --btn-takeoff the button does nothing (a few likely "default" numbers are pressed too)
     esp2 = TakeoffEsp()
     (tmp_path / "second").mkdir()
-    pkts2 = _run(timeline, 2.0, tmp_path / "second", ["--throttle-rate"], esp=esp2)
+    timeline2 = [*ARM_SEQ, *[(0.9 + 0.1 * k, "js", js_button(b, 1)) for k, b in enumerate((5, 6, 7, 8))]]
+    pkts2 = _run(timeline2, 2.0, tmp_path / "second", ["--throttle-rate"], esp=esp2)
     assert _flagged(pkts2) == [] and esp2.starts == 0

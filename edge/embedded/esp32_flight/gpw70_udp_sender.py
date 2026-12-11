@@ -610,13 +610,17 @@ def takeoff_block_reason(telem: dict | None, telem_age_s: float, kill_latched: b
 # Reasons after which the sender takes over the ESP's mode as its own request (the ESP is back in M3 and ignores the stale M1)
 TAKEOFF_END_REASONS = ("TAKEOFF_TIMEOUT", "TAKEOFF_ABORT_STICKS", "TAKEOFF_ABORT_TILT", "TAKEOFF_ABORT_ALT_LOST",
                        "TAKEOFF_ABORT_USER", "TAKEOFF_ABORT_RC_HOLD")
+# After these the ESP slides its throttle DOWN (300 us/s) and the craft is not supposed to stay up on a frozen target: in rate mode the
+# target goes to 1000 (a held target >= the ESP value would CANCEL the slide in the firmware: "the pilot asks for more"). After a stick /
+# M3 / RC HOLD abort the target stays where it was synced (the pilot has taken over at that throttle).
+TAKEOFF_LAND_REASONS = ("TAKEOFF_TIMEOUT", "TAKEOFF_ABORT_ALT_LOST", "TAKEOFF_ABORT_TILT")
 TAKEOFF_NOTICES = {
     "TAKEOFF_START": "TAKEOFF: ramp started (ESP owns the throttle; roll/pitch/yaw stick, M3 button or KILL aborts)",
     "TAKEOFF_COMPLETE": "TAKEOFF DONE: M1 holds the height (0.40 m); M3 button = manual",
-    "TAKEOFF_TIMEOUT": "TAKEOFF TIMEOUT: no height in 2.5 s at the ceiling -> M3, throttle sliding down - take over or land!",
-    "TAKEOFF_ABORT_STICKS": "TAKEOFF ABORTED by the roll/pitch/yaw stick -> M3, throttle sliding down",
-    "TAKEOFF_ABORT_TILT": "TAKEOFF ABORTED: tilt > 45 deg -> M3, throttle sliding down",
-    "TAKEOFF_ABORT_ALT_LOST": "TAKEOFF ABORTED: altimeter lost -> M3, throttle sliding down",
+    "TAKEOFF_TIMEOUT": "TAKEOFF TIMEOUT: no height in 2.5 s at the ceiling -> M3, throttle sliding down (target 1000) - take over or land!",
+    "TAKEOFF_ABORT_STICKS": "TAKEOFF ABORTED by the roll/pitch/yaw stick -> M3, manual at the throttle it had",
+    "TAKEOFF_ABORT_TILT": "TAKEOFF ABORTED: tilt > 45 deg -> M3, throttle sliding down (target 1000)",
+    "TAKEOFF_ABORT_ALT_LOST": "TAKEOFF ABORTED: altimeter lost -> M3, throttle sliding down (target 1000)",
     "TAKEOFF_ABORT_USER": "TAKEOFF ABORTED: M3 requested",
     "TAKEOFF_ABORT_RC_HOLD": "TAKEOFF ABORTED: RC HOLD (STAGE1 slides the throttle down)",
     "DENY_TAKEOFF": "TAKEOFF REFUSED by the ESP (must be on the floor < 0.10 m, throttle low, sticks centred, level)",
@@ -1174,7 +1178,13 @@ def main() -> None:
                     esp_armed = bool(sflags_rx & STATUS_ARMED)
                     esp_kill = bool(sflags_rx & STATUS_KILL)
 
-                    if parsed["reason"] in ("ALT_FAIL_FALLBACK_M3", "STICK_OVERRIDE_TO_M2", "AUTO_LEASE_EXPIRED"):
+                    if parsed["reason"] == "AUTO_LEASE_EXPIRED" and req_mode == 5:
+                        # M5 asked, no lease yet: the firmware answers M2 + AUTO_LEASE_EXPIRED in the SAME 20 ms step, and the Pi's brain
+                        # (edge/flight_link) starts leasing only after it sees that very frame. Copying the ESP's M2 into the request
+                        # here would cancel M5 one frame later, so it could never be held. Keep asking; [2]/[3] or a stick move leave M5.
+                        if parsed["reason"] != prev_esp_reason:
+                            flash_notice("M5 requested, waiting for a lease from the brain (flight_link --auto)... [2]/[3] cancels", sec=4.0, bell=False)
+                    elif parsed["reason"] in ("ALT_FAIL_FALLBACK_M3", "STICK_OVERRIDE_TO_M2", "AUTO_LEASE_EXPIRED"):
                         req_mode = int(parsed["mode_id"])
                     # take-off outcomes: on the EDGE only (a level sync would let one stale frame cancel a new request, and the
                     # firmware aborts a take-off whose request has fallen back to M3)
@@ -1183,6 +1193,8 @@ def main() -> None:
                         if reason_now in TAKEOFF_END_REASONS:
                             req_mode = int(parsed["mode_id"])
                             send_takeoff_frames = 0
+                        if reason_now in TAKEOFF_LAND_REASONS and thr_rate is not None:
+                            thr_rate.reset()          # throttle target -> 1000: lets the ESP's slide-down run (see TAKEOFF_LAND_REASONS)
                         if reason_now in TAKEOFF_NOTICES:
                             flash_notice(TAKEOFF_NOTICES[reason_now], sec=6.0 if reason_now in TAKEOFF_END_REASONS else 3.0,
                                          bell=reason_now in TAKEOFF_END_REASONS or reason_now == "DENY_TAKEOFF")
