@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.test_sender_throttle_rate import ARM_SEQ, FakeEsp, _run, at, linux_only, window  # noqa: E402
+from tests.test_sender_throttle_rate import ARM_SEQ, AX_THR, FakeEsp, _run, at, js_axis, linux_only, rt_pulse, window  # noqa: E402
 
 
 def _m5_run(tmp_path: Path, reason: int, timeline_extra: list, duration: float = 3.0):
@@ -49,3 +49,26 @@ def test_alt_fail_fallback_still_syncs_the_request(tmp_path: Path) -> None:
     esp.mode_id, esp.reason = 3, 7                      # 7 = ALT_FAIL_FALLBACK_M3
     pkts = _run([*ARM_SEQ, (0.90, "key", b"1")], 2.5, tmp_path, [], esp=esp)
     assert at(pkts, 2.0).req == 3
+
+
+@linux_only
+def test_arm_is_blocked_while_m5_is_requested_and_works_again_after_3(tmp_path: Path) -> None:
+    """The M5 request survives KILL and disarm (sender and firmware both keep their mode), and an arm in M5 on the floor would run
+    AltitudeHold there with no lease (hover throttle for 1 s). So: no ARM from the sender while req_mode == 5."""
+    esp = FakeEsp()
+    out = tmp_path / "hud.txt"
+    timeline = [(0.10, "js", js_axis(AX_THR, 0)), (0.20, "key", b"5"), *rt_pulse(0.40),          # M5 requested, ARM refused
+                (0.80, "key", b"3"), *rt_pulse(1.00),                                          # [3], ARM works
+                (1.40, "key", b"5"),                                                           # M5 in the air
+                (1.60, "key", b" "), (1.90, "key", b"r"),                                      # KILL in M5, reset
+                *rt_pulse(2.10),                                                               # the request is still 5: ARM refused again
+                (2.50, "key", b"3"), *rt_pulse(2.70)]                                          # [3] -> ARM works again
+    pkts = _run(timeline, 3.5, tmp_path, ["--enable-auto"], esp=esp, stdout_path=out)
+    assert all(p.aux1 == 1000 for p in window(pkts, 0.5, 0.75))            # refused at the start
+    assert at(pkts, 1.3).aux1 == 1900 and at(pkts, 1.3).req == 3           # [3] + RT: armed
+    assert at(pkts, 1.5).req == 5
+    assert all(p.aux1 == 1000 for p in window(pkts, 2.2, 2.45))            # after KILL + [r]: the RT pulse is refused (req is still 5)
+    assert at(pkts, 3.2).aux1 == 1900 and at(pkts, 3.2).req == 3
+    assert esp.arm_events == 2
+    hud = out.read_bytes().decode(errors="replace")
+    assert hud.count("ARM BLOCKED: M5 is requested") >= 1

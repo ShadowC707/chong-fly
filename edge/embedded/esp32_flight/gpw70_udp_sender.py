@@ -845,6 +845,11 @@ def main() -> None:
             if req_mode == 0:
                 flash_notice("ARM BLOCKED in M0:SENSORS (select M3 or M1/M2)!")
                 return
+            if req_mode == 5:
+                # The request survives KILL / disarm (the firmware keeps its mode too). M5 runs AltitudeHold: armed on the floor with
+                # no lease it would hold the hover throttle for 1 s there (ALT_FAIL_HOLD_1S). It is entered in the air: [3] first.
+                flash_notice("ARM BLOCKED: M5 is requested - M5 is for the air. Press [3], arm, take off with [t], then [5].", sec=5.0)
+                return
             if kill_latched or not link_ok:
                 return
             if thr_rate is not None:
