@@ -64,7 +64,10 @@ struct AltitudeConfig {
     float max_range_m = 1.90f;               // Physical VL53L0X ceiling (~1.8..1.9 m)
     float min_tilt_cosine = 0.70f;           // ~45.6 deg max tilt for valid laser cone
     float emitter_below_center_m = 0.018f;
-    float max_age_s = 0.060f;                // 60 ms max sample age
+    float max_age_s = 0.120f;                // a sample older than this is LATE (was 60 ms; one 73 ms sample ended an M1 hold on 12.12)
+    int   stale_ticks_to_fault = 3;          // STALE_TELEMETRY only after this many CONSECUTIVE late update() calls (a fresh one resets).
+                                             // Counted per control tick, NOT per distinct sample: a frozen altimeter never delivers a new
+                                             // sample and still faults after 3 late ticks (~175 ms sample age at 20 ms ticks).
     float max_sample_gap_s = 0.100f;         // 100 ms max gap between samples
     float max_vertical_speed_mps = 3.0f;
     float range_jump_slack_m = 0.03f;
@@ -92,6 +95,7 @@ public:
         pwm_ = 1000.0f;
         velocity_mps_ = 0.0f;
         integral_ = 0.0f;
+        stale_ticks_ = 0;
         fault_ = AltFault::NONE;
         last_cmd_ = AltitudeCommand{};
     }
@@ -168,9 +172,21 @@ public:
         const float raw_age = now_s - sample.timestamp_s;
         // Clamp tiny negative skew (<= 5 ms) from cross-core timestamp capture to 0.0 s
         const float age = (raw_age < 0.0f && raw_age >= -0.005f) ? 0.0f : raw_age;
-        if (sample.timestamp_s < 0.0f || age < 0.0f || age > cfg_.max_age_s + 1e-4f) {
-            return reject(AltFault::STALE_TELEMETRY);
+        if (sample.timestamp_s < 0.0f || age < 0.0f) {
+            return reject(AltFault::STALE_TELEMETRY);   // a sample from the future / without a clock: not lateness, no tolerance
         }
+        if (age > cfg_.max_age_s + 1e-4f) {
+            // A LATE sample. Tolerated for (stale_ticks_to_fault - 1) consecutive ticks: the previous output is held, nothing else
+            // advances (the sample is not used, the integrator does not move). Without a previous output there is nothing to hold.
+            ++stale_ticks_;
+            if (stale_ticks_ >= cfg_.stale_ticks_to_fault || !has_prev_ || !has_pwm_) {
+                return reject(AltFault::STALE_TELEMETRY);
+            }
+            now_s_ = now_s;   // control time keeps advancing, so the next accepted update sees the real tick spacing (ctrl_gap)
+            last_cmd_ = AltitudeCommand{pwm_, height_m_, velocity_mps_, true, true, AltFault::NONE};
+            return last_cmd_;
+        }
+        stale_ticks_ = 0;
         if (sample.slant_range_m < cfg_.min_range_m || sample.slant_range_m > cfg_.max_range_m) {
             return reject(AltFault::OUT_OF_RANGE);
         }
@@ -256,6 +272,7 @@ public:
     float max_pwm() const { return cfg_.max_pwm; }
     float last_pwm() const { return has_pwm_ ? pwm_ : cfg_.hover_pwm; }
     AltFault fault() const { return fault_; }
+    int stale_ticks() const { return stale_ticks_; }
     const AltitudeConfig& config() const { return cfg_; }
     const AltitudeCommand& last_command() const { return last_cmd_; }
 
@@ -282,6 +299,7 @@ private:
     float height_m_ = 0.0f;
     float velocity_mps_ = 0.0f;
     float integral_ = 0.0f;
+    int stale_ticks_ = 0;
     float pwm_ = 1000.0f;
     AltFault fault_ = AltFault::NONE;
     AltitudeCommand last_cmd_{};

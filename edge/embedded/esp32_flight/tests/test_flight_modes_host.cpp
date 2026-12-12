@@ -2234,6 +2234,179 @@ int main() {
     }
     std::printf("[PASS] 58. AUTOCAL estimate = window mean (stays within 6 us of the true hover under a 2 Hz +-0.03 m altimeter ripple)\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (58/58) ===\n");
+
+    // ---- 59-64: AltitudeHold late-sample tolerance (limit 120 ms, STALE_TELEMETRY after 3 CONSECUTIVE late update() calls) -------------------
+    // Helper: an AltitudeHold that has accepted 10 samples (30 Hz captures, delivered 15 ms late, one update per capture).
+    auto primed_hold = [](AltitudeHold& ah, float& last_ts, float& last_now) {
+        assert(ah.configure_hover(1600.0f));
+        last_ts = 1.0f; last_now = 1.015f;
+        for (int k = 0; k < 10; ++k) {
+            last_ts = 1.0f + static_cast<float>(k) / 30.0f; last_now = last_ts + 0.015f;
+            const AltitudeCommand c = ah.update(AltitudeSample{0.482f, 0.0f, 0.0f, last_ts, true}, last_now, 0.50f);
+            assert(c.ok);
+        }
+    };
+
+    // The control loop ticks every 20 ms. `AltStep` replays one tick: it advances `now` by 20 ms and hands AltitudeHold the sample `sts` (a capture time).
+    struct AltStep {
+        AltitudeHold ah; float ts = 0.0f, now = 0.0f;
+        AltitudeCommand step(float sample_ts, float slant = 0.482f) { now += 0.020f; return ah.update(AltitudeSample{slant, 0.0f, 0.0f, sample_ts, true}, now, 0.50f); }
+        float age(float sample_ts) const { return now + 0.020f - sample_ts; }   // age the NEXT step() will see
+    };
+    auto fresh_stream = [&](AltStep& a) { primed_hold(a.ah, a.ts, a.now); };   // S0 captured at a.ts, last tick at a.ts + 15 ms
+
+    // 59. Default limit is 120 ms: ages 35..115 ms of the SAME held sample (a dropped capture, the 12.12 event peaked at 73 ms) are all ordinary ticks;
+    //     the first tick past 120 ms is a LATE tick (held, counter 1)
+    {
+        AltStep a; fresh_stream(a);
+        assert(a.ah.config().max_age_s > 0.1199f && a.ah.config().max_age_s < 0.1201f && a.ah.config().stale_ticks_to_fault == 3);
+        float seen_73 = -1.0f;
+        for (int j = 0; j < 5; ++j) {                                      // ages 35, 55, 75, 95, 115 ms
+            const float age = a.age(a.ts);
+            const AltitudeCommand c = a.step(a.ts);
+            assert(c.ok && c.fault == AltFault::NONE && a.ah.stale_ticks() == 0);
+            if (age > 0.070f && age < 0.080f) seen_73 = age;
+        }
+        assert(seen_73 > 0.0f);
+        const AltitudeCommand late = a.step(a.ts);                          // age 135 ms
+        assert(late.ok && a.ah.stale_ticks() == 1 && a.ah.fault() == AltFault::NONE);
+    }
+    std::printf("[PASS] 59. AltitudeHold: limit 120 ms (ages 35..115 ms incl. ~75 ms are ordinary, the first tick past 120 ms is counted as late)\n");
+
+    // 60. A late tick is HELD (previous output, no fault latch); a fresh sample resets the counter; 1 late, 2 late, 2+fresh+2+fresh never fault;
+    //     3 consecutive late ticks do, and the fault stays latched until reset()
+    {
+        for (int late_ticks = 1; late_ticks <= 2; ++late_ticks) {          // the old sample goes late for 1 or 2 ticks, then a delayed capture arrives
+            AltStep a; fresh_stream(a);
+            for (int j = 0; j < 5; ++j) assert(a.step(a.ts).ok);              // ages 35..115
+            const float held_pwm = a.ah.last_pwm(), held_h = a.ah.last_command().height_m;
+            for (int j = 0; j < late_ticks; ++j) {                            // ages 135, 155: held
+                const AltitudeCommand c = a.step(a.ts);
+                assert(c.ok && c.fault == AltFault::NONE && std::fabs(c.throttle_pwm - held_pwm) < 1e-3f && std::fabs(c.height_m - held_h) < 1e-6f);
+                assert(a.ah.stale_ticks() == j + 1 && a.ah.fault() == AltFault::NONE);
+            }
+            // a capture taken 45/65 ms after S0 and delivered late (age 110 ms when the loop sees it): fresh, dt 45/65 ms < 100 ms
+            const float ts1 = a.ts + (late_ticks == 1 ? 0.045f : 0.065f);
+            const float pwm_before = a.ah.last_pwm();
+            const AltitudeCommand c = a.step(ts1, 0.40f);                     // the new capture reads 0.10 m lower: the loop wants MORE throttle, slew-limited
+            assert(c.ok && c.fault == AltFault::NONE && a.ah.stale_ticks() == 0 && a.ah.fault() == AltFault::NONE);
+            assert(c.throttle_pwm > pwm_before && c.throttle_pwm - pwm_before <= 150.0f * 0.020f + 0.05f);   // one 20 ms tick of slew, not 2-3 ticks'
+            // the counter really restarted: two more late ticks on the new sample are tolerated again (1+1 or 2+2 never add up to 3)
+            for (int j = 0; j < 6 && a.age(ts1) < 0.125f; ++j) assert(a.step(ts1).ok);
+            for (int j = 0; j < late_ticks; ++j) assert(a.step(ts1).ok && a.ah.stale_ticks() == j + 1);
+            assert(a.ah.fault() == AltFault::NONE);
+        }
+        AltStep c3; fresh_stream(c3);
+        for (int j = 0; j < 5; ++j) assert(c3.step(c3.ts).ok);
+        assert(c3.step(c3.ts).ok);                                          // 135 ms: late #1
+        assert(c3.step(c3.ts).ok);                                          // 155 ms: late #2
+        const AltitudeCommand f = c3.step(c3.ts);                           // 175 ms: late #3 -> fault
+        assert(!f.ok && f.fault == AltFault::STALE_TELEMETRY && c3.ah.fault() == AltFault::STALE_TELEMETRY);
+        const AltitudeCommand still = c3.step(c3.ts + 0.150f);              // a fresh sample does not clear a latched fault
+        assert(!still.ok && still.fault == AltFault::STALE_TELEMETRY);
+        c3.ah.reset(); assert(c3.ah.stale_ticks() == 0 && c3.ah.fault() == AltFault::NONE);
+    }
+    std::printf("[PASS] 60. Late ticks are held (output unchanged, no latch); a fresh sample resets the counter; 3 consecutive late ticks fault (latched)\n");
+
+    // 61. A frozen altimeter (no new sample ever) still faults: 3 late ticks after the age passes 120 ms (~175 ms), not never. A future timestamp and a
+    //     first update with nothing to hold fault at once.
+    {
+        AltStep a; fresh_stream(a);
+        float fault_age = -1.0f; int ok_ticks = 0;
+        for (int i = 0; i < 40; ++i) {
+            const float age = a.age(a.ts);
+            const AltitudeCommand c = a.step(a.ts);
+            if (!c.ok) { fault_age = age; assert(c.fault == AltFault::STALE_TELEMETRY); break; }
+            ++ok_ticks;
+        }
+        std::printf("    (frozen altimeter: STALE_TELEMETRY at sample age %.0f ms after %d accepted ticks)\n", fault_age * 1000.0f, ok_ticks);
+        assert(fault_age > 0.1199f && fault_age <= 0.1901f);
+        AltStep fut; fresh_stream(fut);
+        const AltitudeCommand f = fut.step(fut.now + 0.040f);                // capture time 20 ms in the FUTURE of this tick
+        assert(!f.ok && f.fault == AltFault::STALE_TELEMETRY);
+        AltitudeHold first; assert(first.configure_hover(1600.0f));
+        const AltitudeCommand g = first.update(AltitudeSample{0.482f, 0.0f, 0.0f, 1.0f, true}, 1.130f, 0.50f);   // late on the very first update
+        assert(!g.ok && g.fault == AltFault::STALE_TELEMETRY);
+    }
+    std::printf("[PASS] 61. Frozen altimeter still faults (~175 ms); future timestamp and a first update with nothing to hold fault at once\n");
+
+    // 62. max_sample_gap_s is NOT widened: a recovery sample taken 130 ms after the held one trips NONMONOTONIC_GAP (a sensor stall > 100 ms still ends
+    //     the hold, the late-tick tolerance does not change that); 99 ms is allowed
+    {
+        AltStep a; fresh_stream(a);
+        for (int j = 0; j < 5; ++j) assert(a.step(a.ts).ok);                 // ages 35..115
+        assert(a.step(a.ts).ok && a.ah.stale_ticks() == 1);                    // 135 ms: late #1, held
+        const AltitudeCommand c = a.step(a.ts + 0.130f);                       // the next capture is 130 ms after S0 (a real stall, not a late delivery)
+        assert(!c.ok && c.fault == AltFault::NONMONOTONIC_GAP);
+        AltStep b; fresh_stream(b);
+        for (int j = 0; j < 5; ++j) assert(b.step(b.ts).ok);
+        assert(b.step(b.ts + 0.099f).ok);                                      // 99 ms between captures: fine
+    }
+    std::printf("[PASS] 62. max_sample_gap_s unchanged: a recovery sample 130 ms after the held one faults NONMONOTONIC_GAP, 99 ms does not\n");
+
+    // M1 level (Rig): a 30 Hz altimeter whose captures are k/30 s, delivered 15 ms late; some captures can be dropped.
+    auto newest_capture = [](float t, float lag, float drop_lo, float drop_hi) -> float {
+        for (int k = static_cast<int>(std::floor((t - lag) * 30.0f)); k > 0; --k) {
+            const float tc = static_cast<float>(k) / 30.0f;
+            if (tc >= drop_lo && tc < drop_hi) continue;     // this capture never reaches the control loop
+            return tc;
+        }
+        return 0.0f;
+    };
+    auto start_m1 = [&](Rig& r) {
+        arm_on_floor(r, true);
+        r.slant_m = 0.482f; r.pin.req_mode = FlightMode::M1_HOVER;
+        ModeStepOutput o{};
+        for (int i = 0; i < 20; ++i) { r.sample_ts = newest_capture(r.t, 0.015f, 1e9f, 1e9f); o = r.step(0); }
+        assert(o.active_mode == FlightMode::M1_HOVER && !o.alt_fail_hold);
+        return o;
+    };
+
+    // 63. M1 survives ONE dropped capture (sample age peaks ~70-80 ms, the 12.12 event); the same stream used to trip the 60 ms limit
+    {
+        Rig r; ModeStepOutput o = start_m1(r);
+        const float drop_tc = std::ceil((r.t + 0.30f) * 30.0f) / 30.0f;
+        float max_age = 0.0f;
+        for (int i = 0; i < 80; ++i) {
+            r.sample_ts = newest_capture(r.t, 0.015f, drop_tc, drop_tc + 1.0f / 60.0f);
+            max_age = std::max(max_age, r.t - r.sample_ts);
+            o = r.step(0);
+            assert(o.active_mode == FlightMode::M1_HOVER && !o.alt_fail_hold && o.reason != ModeReason::ALT_FAIL_HOLD_1S);
+        }
+        std::printf("    (one dropped capture: max sample age seen by the control loop %.0f ms, M1 held)\n", max_age * 1000.0f);
+        assert(max_age > 0.064f && max_age < 0.12f);          // the scenario really exercises the 60..120 ms band
+    }
+    std::printf("[PASS] 63. M1 holds through one dropped altimeter capture (sample age in the 60..120 ms band)\n");
+
+    // 64. A frozen altimeter in M1: ALT_FAIL_HOLD_1S starts 3 late ticks after the age passes 120 ms (<= ~190 ms), then M3 after 1 s as before
+    {
+        Rig r; ModeStepOutput o = start_m1(r);
+        const float freeze_tc = std::ceil((r.t + 0.30f) * 30.0f) / 30.0f;
+        float age_at_hold = -1.0f; int hold_tick = -1;
+        for (int i = 0; i < 160 && o.active_mode == FlightMode::M1_HOVER; ++i) {
+            r.sample_ts = newest_capture(r.t, 0.015f, freeze_tc, 1e9f);
+            const float age = r.t - r.sample_ts;
+            o = r.step(0);
+            if (hold_tick < 0 && o.alt_fail_hold) { hold_tick = i; age_at_hold = age; }
+        }
+        std::printf("    (frozen altimeter in M1: ALT_FAIL_HOLD_1S at sample age %.0f ms, fallback to M3 afterwards)\n", age_at_hold * 1000.0f);
+        assert(hold_tick >= 0 && age_at_hold >= 0.12f && age_at_hold <= 0.195f);
+        assert(o.active_mode == FlightMode::M3_NORMAL && o.reason == ModeReason::ALT_FAIL_FALLBACK_M3 && o.alt_fail_manual_latch);
+        // and a stall that RECOVERS after >100 ms between captures: the recovery sample trips the unchanged gap rule (reported, not widened)
+        Rig q; ModeStepOutput p = start_m1(q);
+        const float stall_lo = std::ceil((q.t + 0.30f) * 30.0f) / 30.0f;
+        bool saw_hold = false;
+        for (int i = 0; i < 80; ++i) {
+            q.sample_ts = newest_capture(q.t, 0.015f, stall_lo, stall_lo + 0.150f);
+            p = q.step(0);
+            if (p.alt_fail_hold || p.reason == ModeReason::ALT_FAIL_HOLD_1S) saw_hold = true;
+        }
+        assert(saw_hold && q.mgr.altitude_hold().fault() != AltFault::NONE);
+        std::printf("    (150 ms stall that recovers: AltitudeHold fault = %d, 6 = NONMONOTONIC_GAP, 3 = STALE_TELEMETRY)\n",
+                    static_cast<int>(q.mgr.altitude_hold().fault()));
+    }
+    std::printf("[PASS] 64. M1 with a frozen altimeter: hold within ~190 ms of sample age, M3 fallback after 1 s; a recovered 150 ms stall still ends M1\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (64/64) ===\n");
     return 0;
 }
