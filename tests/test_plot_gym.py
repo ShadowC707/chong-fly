@@ -238,3 +238,13 @@ def test_hud_shows_the_front_tof(tmp_path: Path) -> None:
 def test_a_disarmed_m5_is_not_a_lease() -> None:
     d = {"t": [0.0, 0.02, 0.04], "mode_id": [5.0, 5.0, math.nan], "armed": [False, False, True]}
     assert plot_gym.lease_events(d) == []
+
+
+def test_a_journal_frame_without_an_esp_seq_is_not_glued_to_csv_seq_zero(tmp_path: Path) -> None:
+    # the 16-bit seq wraps to 0 about every 22 minutes: a frame that carries no seq must stay unmatched, not land on that CSV row
+    d = {"seq": [0.0, 1.0, 2.0], "t": [10.0, 10.02, 10.04]}
+    frames = [{"request": "SHADOW", "reason": "x", "trace": {"supervised_pwm": [1200.0, 1500.0, 1500.0, 1500.0]}},
+              {"esp": {"seq": 1}, "request": "SHADOW", "reason": "x", "trace": {"supervised_pwm": [1200.0, 1501.0, 1502.0, 1503.0]}}]
+    (tmp_path / "session.json").write_text(json.dumps({"frames": frames}))
+    j = plot_gym.load_journal(tmp_path / "session.json", d)
+    assert j["unmatched"] == 1 and j["t"] == [10.02] and j["r"] == [1501.0]
