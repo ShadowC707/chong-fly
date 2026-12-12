@@ -26,7 +26,8 @@ HPP = REPO_ROOT / "edge/embedded/esp32_flight/include/flight_protocol.hpp"
 REASON_CODES = {name: code for name, code in (
     ("TAKEOFF_START", 13), ("TAKEOFF_COMPLETE", 14), ("TAKEOFF_TIMEOUT", 15), ("TAKEOFF_ABORT_STICKS", 16),
     ("TAKEOFF_ABORT_TILT", 17), ("TAKEOFF_ABORT_ALT_LOST", 18), ("DENY_TAKEOFF", 19), ("TAKEOFF_ABORT_USER", 20),
-    ("TAKEOFF_ABORT_RC_HOLD", 21))}
+    ("TAKEOFF_ABORT_RC_HOLD", 21), ("CAL_START", 22), ("CAL_COMPLETE", 23), ("CAL_TIMEOUT", 24), ("CAL_ABORT_HIGH", 25),
+    ("CAL_RESULT_BAD", 26))}
 
 
 # --- the C++ header and the Python tables must agree -------------------------------------------------------------
@@ -51,6 +52,23 @@ def test_flag_and_status_bit_match_the_cpp_header() -> None:
     assert sender.STATUS_TAKEOFF == 1 << 14
     taken = {int(m.group(1), 16) for m in re.finditer(r"kRcFlag\w+\s*=\s*(0x[0-9A-Fa-f]+)", text)}
     assert len(taken) == len(re.findall(r"kRcFlag\w+\s*=", text))              # no two flags share a bit
+
+
+def test_autocal_flag_and_status_bit_match_the_cpp_header() -> None:
+    text = HPP.read_text()
+    assert int(re.search(r"kRcFlagAutoCal\s*=\s*(0x[0-9A-Fa-f]+)", text).group(1), 16) == sender.RC_FLAG_AUTOCAL == 0x80
+    assert int(re.search(r"kStatusAutoCal\s*=\s*\(1u << (\d+)\)", text).group(1)) == 15 and sender.STATUS_AUTOCAL == 1 << 15
+    assert flight_logger.decode_telem is not None
+
+
+def test_decode_telem_reports_the_autocal_bit() -> None:
+    esp = FakeEsp()
+    esp.takeoff, esp.autocal, esp.reason = True, True, 22
+    row = flight_logger.decode_telem(esp.reply(1900, 1000), 1_000_000)
+    assert row["autocal"] == 1 and row["takeoff"] == 1 and row["reason"] == "CAL_START"
+    esp.takeoff, esp.autocal, esp.reason = True, False, 13
+    row = flight_logger.decode_telem(esp.reply(1900, 1000), 1_000_000)
+    assert row["autocal"] == 0 and row["takeoff"] == 1                         # a plain take-off is not a calibration
 
 
 def test_decode_telem_reports_the_takeoff_bit_and_the_new_reasons() -> None:
@@ -107,6 +125,25 @@ def test_rate_throttle_follows_the_esp_during_the_takeoff_and_syncs_once_at_the_
         assert r.target == esp_out                                              # the stick (+300 us/s) is ignored
     assert r.tick(dt_s=0.02, stick_rate_us_s=0.0, reset=False, freeze_cause=None, link_loss_event=False, sync_us=1240.0) == "synced"
     assert r.target == 1240.0 and not r.frozen
+
+
+def test_block_reason_names_the_key_and_the_autocal_status_follows_the_esp_like_the_takeoff() -> None:
+    assert sender.takeoff_block_reason(_telem(), 0.1, False, False, 1000, key="p") is None
+    got = sender.takeoff_block_reason(_telem(armed=False), 0.1, False, False, 1000, key="p")
+    assert got is not None and got.startswith("p refused") and "not armed" in got
+    got = sender.takeoff_block_reason(_telem(flags=sender.STATUS_TAKEOFF | sender.STATUS_AUTOCAL), 0.1, False, False, 1000, key="p")
+    assert got is not None and got.startswith("p refused") and "already running" in got       # no second request over a running one
+    f = sender.throttle_rate_freeze_reason
+    assert f(True, _telem(flags=sender.STATUS_TAKEOFF | sender.STATUS_AUTOCAL), 0.1) == "TAKEOFF"   # the same follow cause as the take-off
+    assert f(True, _telem(flags=sender.STATUS_TAKEOFF), 0.1) == "TAKEOFF"
+    assert f(True, _telem(flags=sender.STATUS_TAKEOFF | sender.STATUS_AUTOCAL | sender.STATUS_RC_HOLD), 0.1) == "RC HOLD"
+
+
+def test_cal_end_reasons_are_handled_like_the_emergency_take_off_aborts() -> None:
+    for why in ("CAL_TIMEOUT", "CAL_ABORT_HIGH", "CAL_RESULT_BAD"):
+        assert why in sender.TAKEOFF_END_REASONS and why in sender.TAKEOFF_LAND_REASONS and why in sender.TAKEOFF_NOTICES
+    assert "CAL_COMPLETE" in sender.TAKEOFF_NOTICES and "CAL_COMPLETE" not in sender.TAKEOFF_END_REASONS
+    assert "CAL_START" in sender.TAKEOFF_NOTICES
 
 
 # --- command line ------------------------------------------------------------------------------------------------
@@ -322,3 +359,145 @@ def test_btn_takeoff_button_does_what_the_t_key_does(tmp_path: Path) -> None:
     timeline2 = [*ARM_SEQ, *[(0.9 + 0.1 * k, "js", js_button(b, 1)) for k, b in enumerate((5, 6, 7, 8))]]
     pkts2 = _run(timeline2, 2.0, tmp_path / "second", ["--throttle-rate"], esp=esp2)
     assert _flagged(pkts2) == [] and esp2.starts == 0
+
+
+# --- the `p` key (automatic hover calibration) ------------------------------------------------------------------------
+
+class CalEsp(TakeoffEsp):
+    """TakeoffEsp + the AUTOCAL contract: RC_FLAG_AUTOCAL (rising edge, armed M3, throttle low) starts it, STATUS_AUTOCAL rides with
+    STATUS_TAKEOFF; the same aborts; `ramp_ticks` RC packets later it ends with CAL_COMPLETE and M1."""
+
+    def __init__(self, ramp_ticks: int = 60, on_floor: bool = True) -> None:
+        super().__init__(ramp_ticks, on_floor)
+        self.prev_cal = False
+        self.cal_starts = 0
+        self.cal_completes = 0
+        self.cal_flag_with_takeoff_flag = 0
+
+    def abort(self, why: str) -> None:
+        super().abort(why)
+        self.autocal = False
+
+    def reply_rc(self, f) -> bytes:
+        thr, aux1, req, flags = f[5], f[7], f[11], f[12]
+        roll, pitch, yaw = f[3], f[4], f[6]
+        self.rc_seen.append((thr, req, flags, roll, yaw))
+        flag = bool(flags & sender.RC_FLAG_AUTOCAL)
+        if flag and (flags & sender.RC_FLAG_TAKEOFF):
+            self.cal_flag_with_takeoff_flag += 1
+        edge = flag and not self.prev_cal
+        self.prev_cal = flag
+        if self.takeoff:
+            if any(abs(v - 1500) > 45 for v in (roll, pitch, yaw)):
+                self.abort("TAKEOFF_ABORT_STICKS")
+            elif req == 3:
+                self.abort("TAKEOFF_ABORT_USER")
+            else:
+                self.ticks += 1
+                self.ramp += 12.0
+                self.crsf_override = int(1090 + self.ramp)
+                if self.ticks >= self.ramp_ticks:
+                    self.takeoff = self.autocal = False
+                    self.mode_id = 1
+                    self.reason = REASON_CODES["CAL_COMPLETE"]
+                    self.cal_completes += 1
+        elif edge and self.armed and self.mode_id == 3 and thr < 1050:
+            if self.on_floor:
+                self.takeoff = self.autocal = True
+                self.ramp, self.ticks = 0.0, 0
+                self.reason = REASON_CODES["CAL_START"]
+                self.crsf_override = 1090
+                self.cal_starts += 1
+            else:
+                self.reason = REASON_CODES["DENY_TAKEOFF"]
+        return self.reply(aux1, thr)
+
+
+def _cal_flagged(pkts):
+    return [p for p in pkts if p.flags & sender.RC_FLAG_AUTOCAL]
+
+
+@linux_only
+def test_p_key_sends_the_autocal_flag_for_10_frames_with_the_m1_request_and_follows_the_esp(tmp_path: Path) -> None:
+    esp = CalEsp(ramp_ticks=60)
+    timeline = [*ARM_SEQ, (0.90, "key", b"p"), (1.30, "js", js_axis(AX_THR, FULL_UP)), (1.80, "js", js_axis(AX_THR, 0))]
+    out = tmp_path / "hud.txt"
+    pkts = _run(timeline, 4.0, tmp_path, ["--throttle-rate"], esp=esp, stdout_path=out)
+    fl = _cal_flagged(pkts)
+    assert len(fl) == sender.TAKEOFF_FLAG_FRAMES == 10, [round(p.t, 2) for p in fl]
+    assert fl[-1].t - fl[0].t == pytest.approx(0.18, abs=0.06)                   # contiguous (50 Hz)
+    assert all(p.req == 1 for p in fl) and at(pkts, 0.85).req == 3              # M1 requested WITH the flag, not before
+    assert not [p for p in pkts if p.flags & sender.RC_FLAG_TAKEOFF] and esp.cal_flag_with_takeoff_flag == 0   # only AUTOCAL, never both
+    assert esp.cal_starts == 1 and esp.cal_completes == 1 and esp.aborts == []
+    assert all(p.req == 1 for p in pkts if p.t > fl[0].t)                       # M1 stays requested through and after
+    ramp_pkts = window(pkts, fl[0].t + 0.30, fl[0].t + 0.85)
+    ups = [p.thr for p in ramp_pkts]
+    assert ups == sorted(ups) and ups[-1] - ups[0] > 100                        # followed the ESP's throttle, the stick (full up) is ignored
+    hud = out.read_bytes().decode(errors="replace")
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", hud)
+    assert "AUTOCAL: ramp, then climb to 0.40 m" in hud and "AUTOCAL DONE" in hud
+    assert "AUTOCAL" in plain and "THR RATE FOLLOW" in hud                      # HUD status AUTOCAL, throttle following the ESP
+
+
+@linux_only
+@pytest.mark.parametrize("case", ["disarmed", "no_telemetry", "throttle_not_low", "esp_in_m1", "already_running"])
+def test_p_key_is_refused_and_nothing_is_sent(case: str, tmp_path: Path) -> None:
+    esp: CalEsp | None = CalEsp(ramp_ticks=2000)
+    timeline = [*ARM_SEQ, (0.90, "key", b"p")]
+    if case == "disarmed":
+        timeline = [(0.10, "js", js_axis(AX_THR, 0)), (0.20, "key", b"3"), (0.90, "key", b"p")]
+    elif case == "no_telemetry":
+        esp = None
+    elif case == "throttle_not_low":
+        timeline = [*ARM_SEQ, (0.70, "key", b"W"), (0.90, "key", b"W"), (1.10, "key", b"p")]
+    elif case == "esp_in_m1":
+        esp.mode_id = 1
+    elif case == "already_running":
+        timeline = [*ARM_SEQ, (0.90, "key", b"p"), (1.60, "key", b"p")]            # the second one is refused: a calibration is running
+    out = tmp_path / "hud.txt"
+    pkts = _run(timeline, 2.4, tmp_path, ["--throttle-rate"], esp=esp, stdout_path=out)
+    if case == "already_running":
+        assert len(_cal_flagged(pkts)) == sender.TAKEOFF_FLAG_FRAMES            # one request, not two
+        assert esp.cal_starts == 1
+    else:
+        assert _cal_flagged(pkts) == []
+        assert all(p.req != 1 for p in pkts) or case == "esp_in_m1"
+        if esp is not None:
+            assert esp.cal_starts == 0
+    assert "p refused" in out.read_bytes().decode(errors="replace")
+
+
+@linux_only
+def test_kill_right_after_p_cancels_the_remaining_autocal_frames(tmp_path: Path) -> None:
+    esp = CalEsp(ramp_ticks=500)
+    timeline = [*ARM_SEQ, (0.90, "key", b"p"), (0.93, "key", b" "), (1.05, "js", js_axis(AX_THR, 32767)), (1.10, "key", b"r")]
+    pkts = _run(timeline, 2.4, tmp_path, ["--throttle-rate"], esp=esp)
+    killed = [p for p in pkts if 0.98 < p.t < 1.08]
+    assert killed and all(p.flags & sender.RC_FLAG_KILL and not p.flags & sender.RC_FLAG_AUTOCAL for p in killed)
+    after_reset = [p for p in pkts if p.t > 1.13]
+    assert after_reset and not [p for p in after_reset if p.flags & (sender.RC_FLAG_AUTOCAL | sender.RC_FLAG_KILL)]
+
+
+@linux_only
+@pytest.mark.parametrize("why", ["CAL_TIMEOUT", "CAL_ABORT_HIGH", "CAL_RESULT_BAD"])
+def test_cal_failures_put_the_target_to_1000_and_return_the_request_to_m3(why: str, tmp_path: Path) -> None:
+    esp = CalEsp(ramp_ticks=2000)
+    timeline = [*ARM_SEQ, (0.90, "key", b"p"), (1.60, "call", lambda: esp.abort(why))]
+    out = tmp_path / "hud.txt"
+    pkts = _run(timeline, 2.6, tmp_path, ["--throttle-rate"], esp=esp, stdout_path=out)
+    assert at(pkts, 1.55).thr > 1200 and at(pkts, 1.55).req == 1                # followed the ESP, M1 requested
+    assert at(pkts, 1.9).thr == 1000                                            # the held value would have cancelled the ESP's slide-down
+    assert at(pkts, 2.3).req == 3                                               # the request is back at the ESP's M3, flags stopped
+    assert not [p for p in pkts if p.t > 1.65 and p.flags & sender.RC_FLAG_AUTOCAL]
+    assert "AUTOCAL" in out.read_bytes().decode(errors="replace")
+
+
+@linux_only
+def test_p_key_works_after_a_stick_abort_with_a_low_throttle(tmp_path: Path) -> None:
+    esp = CalEsp(ramp_ticks=2000)
+    timeline = [*ARM_SEQ, (0.90, "key", b"p"), (1.60, "js", js_axis(2, 12000)), (1.70, "js", js_axis(2, 0)),
+                (2.20, "js", js_axis(AX_THR, 32767)), (4.40, "js", js_axis(AX_THR, 0)), (4.70, "key", b"p")]
+    pkts = _run(timeline, 6.5, tmp_path, ["--throttle-rate"], esp=esp)
+    assert esp.aborts == ["TAKEOFF_ABORT_STICKS"] and esp.cal_starts == 2 and esp.takeoff and esp.autocal
+    assert len(_cal_flagged(pkts)) == 2 * sender.TAKEOFF_FLAG_FRAMES
+

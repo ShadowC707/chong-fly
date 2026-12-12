@@ -71,6 +71,7 @@ RC_FLAG_ENABLE_AUTO = 0x10
 RC_FLAG_CLEAR_HOVER = 0x20
 RC_FLAG_TAKEOFF = 0x40         # auto take-off request (the ESP acts on the rising edge only); sent for TAKEOFF_FLAG_FRAMES frames
 TAKEOFF_FLAG_FRAMES = 10
+RC_FLAG_AUTOCAL = 0x80         # automatic hover calibration at 0.40 m (the ESP acts on the rising edge only, together with the M1 request)
 
 STATUS_ARMED = 1 << 0
 STATUS_KILL = 1 << 1
@@ -86,6 +87,7 @@ STATUS_TOF_400K = 1 << 10
 STATUS_HOVER_NVS = 1 << 12
 STATUS_RC_HOLD = 1 << 13  # ESP is ARMED and in STAGE1 RC HOLD (RC silent > 200 ms)
 STATUS_TAKEOFF = 1 << 14  # ESP is running the auto take-off ramp (armed, active mode M3, the throttle is the ESP's)
+STATUS_AUTOCAL = 1 << 15  # ... and it is the hover calibration (bit 14 is set too)
 
 MODE_NAMES = {
     0: "M0:SENSORS",
@@ -119,6 +121,11 @@ REASON_SHORT = {
     "TAKEOFF_ABORT_USER": "TAKEOFF_ABORT:USER",
     "TAKEOFF_ABORT_RC_HOLD": "TAKEOFF_ABORT:RC_HOLD",
     "DENY_TAKEOFF": "DENY:TAKEOFF",
+    "CAL_START": "AUTOCAL",
+    "CAL_COMPLETE": "AUTOCAL_DONE",
+    "CAL_TIMEOUT": "AUTOCAL_TIMEOUT",
+    "CAL_ABORT_HIGH": "AUTOCAL_ABORT:HIGH",
+    "CAL_RESULT_BAD": "AUTOCAL_ABORT:RESULT",
 }
 
 JS_EVENT_FMT = "IhBB"
@@ -284,7 +291,9 @@ def throttle_rate_freeze_reason(tx_ok: bool, telem: dict | None, telem_age_s: fl
     if telem is not None and telem_age_s < TELEM_FRESH_S and (int(telem["status_flags"]) & STATUS_RC_HOLD):
         return "RC HOLD"
     if telem is not None and telem_age_s < TELEM_FRESH_S and (int(telem["status_flags"]) & STATUS_TAKEOFF):
-        return "TAKEOFF"   # the ESP owns the throttle: the target FOLLOWS it, so an abort / hand-off to M3 never jumps
+        # the ESP owns the throttle: the target FOLLOWS it, so an abort / hand-off to M3 never jumps. The hover calibration
+        # (STATUS_AUTOCAL, always together with STATUS_TAKEOFF) is the same cause: RateThrottle / the HUD know "TAKEOFF" only.
+        return "TAKEOFF"
     return None
 
 
@@ -581,39 +590,42 @@ def hover_cmd_block_reason(key: str, telem: dict | None, telem_age_s: float) -> 
     return None
 
 
-def takeoff_block_reason(telem: dict | None, telem_age_s: float, kill_latched: bool, gp_lost: bool, thr_us: int) -> str | None:
-    """The [t] key and the --btn-takeoff gamepad button: None if the take-off request may be sent, else the HUD notice.
+def takeoff_block_reason(telem: dict | None, telem_age_s: float, kill_latched: bool, gp_lost: bool, thr_us: int,
+                         key: str = "t") -> str | None:
+    """The [t] key and the --btn-takeoff gamepad button (and, with key="p", the [p] hover calibration, which has the same
+    preconditions): None if the request may be sent, else the HUD notice.
     Needs: no KILL, a gamepad, FRESH telemetry, the ESP armed in M3 without RC HOLD, no take-off already running and a LOW throttle
     (what this sender is sending, < 1050 = the firmware's own limit). The firmware checks the rest (on the floor, sticks centred,
     tilt) and answers DENY:TAKEOFF."""
     if kill_latched:
-        return "t refused: KILL is latched"
+        return f"{key} refused: KILL is latched"
     if gp_lost:
-        return "t refused: gamepad lost"
+        return f"{key} refused: gamepad lost"
     if telem is None or telem_age_s >= TELEM_FRESH_S:
-        return "t refused: no fresh telemetry"
+        return f"{key} refused: no fresh telemetry"
     sflags = int(telem["status_flags"])
     if not (sflags & STATUS_ARMED):
-        return "t refused: not armed (arm in M3 at minimum throttle first)"
+        return f"{key} refused: not armed (arm in M3 at minimum throttle first)"
     if sflags & STATUS_TAKEOFF:
-        return "t refused: take-off already running"
+        return f"{key} refused: take-off already running"
     if sflags & STATUS_RC_HOLD:
-        return "t refused: RC HOLD"
+        return f"{key} refused: RC HOLD"
     mode_id = int(telem["mode_id"])
     if mode_id != 3:
-        return f"t refused: ESP is in M{mode_id} (the take-off starts from armed M3)"
+        return f"{key} refused: ESP is in M{mode_id} (it starts from armed M3)"
     if thr_us >= 1050:
-        return f"t refused: throttle {thr_us} is not low (< 1050)"
+        return f"{key} refused: throttle {thr_us} is not low (< 1050)"
     return None
 
 
 # Reasons after which the sender takes over the ESP's mode as its own request (the ESP is back in M3 and ignores the stale M1)
 TAKEOFF_END_REASONS = ("TAKEOFF_TIMEOUT", "TAKEOFF_ABORT_STICKS", "TAKEOFF_ABORT_TILT", "TAKEOFF_ABORT_ALT_LOST",
-                       "TAKEOFF_ABORT_USER", "TAKEOFF_ABORT_RC_HOLD")
+                       "TAKEOFF_ABORT_USER", "TAKEOFF_ABORT_RC_HOLD", "CAL_TIMEOUT", "CAL_ABORT_HIGH", "CAL_RESULT_BAD")
 # After these the ESP slides its throttle DOWN (300 us/s) and the craft is not supposed to stay up on a frozen target: in rate mode the
 # target goes to 1000 (a held target >= the ESP value would CANCEL the slide in the firmware: "the pilot asks for more"). After a stick /
 # M3 / RC HOLD abort the target stays where it was synced (the pilot has taken over at that throttle).
-TAKEOFF_LAND_REASONS = ("TAKEOFF_TIMEOUT", "TAKEOFF_ABORT_ALT_LOST", "TAKEOFF_ABORT_TILT")
+TAKEOFF_LAND_REASONS = ("TAKEOFF_TIMEOUT", "TAKEOFF_ABORT_ALT_LOST", "TAKEOFF_ABORT_TILT",
+                        "CAL_TIMEOUT", "CAL_ABORT_HIGH", "CAL_RESULT_BAD")
 TAKEOFF_NOTICES = {
     "TAKEOFF_START": "TAKEOFF: ramp started (ESP owns the throttle; roll/pitch/yaw stick, M3 button or KILL aborts)",
     "TAKEOFF_COMPLETE": "TAKEOFF DONE: M1 holds the height (0.40 m); M3 button = manual",
@@ -624,6 +636,11 @@ TAKEOFF_NOTICES = {
     "TAKEOFF_ABORT_USER": "TAKEOFF ABORTED: M3 requested",
     "TAKEOFF_ABORT_RC_HOLD": "TAKEOFF ABORTED: RC HOLD (STAGE1 slides the throttle down)",
     "DENY_TAKEOFF": "TAKEOFF REFUSED by the ESP (must be on the floor < 0.10 m, throttle low, sticks centred, level)",
+    "CAL_START": "AUTOCAL: ramp, then climb to 0.40 m and measure the hover throttle (~10-20 s; sticks / M3 button / KILL abort)",
+    "CAL_COMPLETE": "AUTOCAL DONE: M1 holds 0.40 m on the measured hover (saved to NVS at disarm); M3 button = manual",
+    "CAL_TIMEOUT": "AUTOCAL TIMEOUT: no steady hover found -> M3, throttle sliding down (target 1000) - take over or land!",
+    "CAL_ABORT_HIGH": "AUTOCAL ABORTED: height > 0.62 m -> M3, throttle sliding down (target 1000)",
+    "CAL_RESULT_BAD": "AUTOCAL ABORTED: the measured hover is out of the believable range -> M3, throttle sliding down (nothing saved)",
 }
 
 
@@ -765,6 +782,7 @@ def main() -> None:
     thr_last_t: float | None = None
     thr_ll_event = False          # the ESP counted a new RC gap > 200 ms (one-shot, consumed by the next tick)
     send_takeoff_frames = 0       # frames still to carry RC_FLAG_TAKEOFF after the [t] key / --btn-takeoff
+    send_autocal_frames = 0       # frames still to carry RC_FLAG_AUTOCAL after the [p] key
     prev_esp_reason = ""          # edge detector for the take-off notices
     thr_follow_cause: str | None = None   # why the rate-throttle target follows the ESP this tick (HUD)
     thr_prev_follow_cause: str | None = None
@@ -813,6 +831,20 @@ def main() -> None:
         req_mode = 1
         send_takeoff_frames = TAKEOFF_FLAG_FRAMES
         flash_notice("TAKEOFF requested (M1 + take-off flag)", bell=False)
+
+    def request_calibrate() -> None:
+        """The [p] key: automatic hover calibration at 0.40 m (same start conditions as the take-off). The ESP climbs, holds, measures the
+        hover throttle, applies it (RAM now, NVS at disarm) and hands over to M1. Needs a fresh telemetry saying armed M3 + low throttle."""
+        nonlocal send_autocal_frames, send_takeoff_frames, req_mode, m4_combo_latched
+        blocked = takeoff_block_reason(telem, time.monotonic() - telem_last_rx, kill_latched, gp_lost, last_thr_us, key="p")
+        if blocked:
+            flash_notice(blocked)
+            return
+        m4_combo_latched = False
+        req_mode = 1
+        send_takeoff_frames = 0         # one request at a time (the firmware would take AUTOCAL anyway when both rise together)
+        send_autocal_frames = TAKEOFF_FLAG_FRAMES
+        flash_notice("AUTOCAL requested (M1 + calibration flag): keep sticks centred, KILL aborts", bell=False)
 
     def request_mode_change(new_mode: int, via_combo: bool = False) -> None:
         nonlocal req_mode, m4_combo_latched, armed
@@ -893,7 +925,7 @@ def main() -> None:
         tty.setcbreak(stdin_fd)
 
     print("=== Chong-Fly M0-M5 Flight Sender (`esp32_flight`, 50 Hz) ===")
-    print("Laptop keys : [SPACE/k/ESC]=KILL | [r]=reset KILL | [0..5]=mode ('$'=M4 combo) | [h]=save HOVER_EST | [c]=clear HOVER_CAL (h/c only in M3 or disarmed) | [t]=AUTO TAKE-OFF (armed M3 on the floor, throttle low) | [q]=quit")
+    print("Laptop keys : [SPACE/k/ESC]=KILL | [r]=reset KILL | [0..5]=mode ('$'=M4 combo) | [h]=save HOVER_EST | [c]=clear HOVER_CAL (h/c only in M3 or disarmed) | [t]=AUTO TAKE-OFF (armed M3 on the floor, throttle low) | [p]=AUTO HOVER CALIBRATION at 0.40 m (same start) | [q]=quit")
     print(
         f"Gamepad btns: KILL={args.kill_btn}(Back/Select) | M0={args.btn_m0}(Start) M1={args.btn_m1} "
         f"M2={args.btn_m2} M3={args.btn_m3} M4={args.btn_combo}+{args.btn_m4} | ARM=RT(ax#{args.arm_axis}) | "
@@ -1012,6 +1044,8 @@ def main() -> None:
                         request_hover_save()
                     elif ch_in in ("t", "T"):
                         request_takeoff()
+                    elif ch_in in ("p", "P"):
+                        request_calibrate()
                     elif ch_in in ("c", "C"):
                         blocked = hover_cmd_block_reason("c", telem, time.monotonic() - telem_last_rx)
                         if blocked:
@@ -1088,6 +1122,7 @@ def main() -> None:
                 thr_prev_follow_cause = thr_follow_cause
             if kill_latched:
                 send_takeoff_frames = 0
+                send_autocal_frames = 0
                 roll, pitch, thr, yaw = 1500, 1500, 1000, 1500
                 aux1 = 1000
                 flags = RC_FLAG_KILL
@@ -1120,6 +1155,9 @@ def main() -> None:
                 if send_takeoff_frames > 0:
                     flags |= RC_FLAG_TAKEOFF
                     send_takeoff_frames -= 1
+                if send_autocal_frames > 0:
+                    flags |= RC_FLAG_AUTOCAL
+                    send_autocal_frames -= 1
                 if send_clear_hover_frames > 0:
                     flags |= RC_FLAG_CLEAR_HOVER
                     send_clear_hover_frames -= 1
@@ -1198,6 +1236,7 @@ def main() -> None:
                         if reason_now in TAKEOFF_END_REASONS:
                             req_mode = int(parsed["mode_id"])
                             send_takeoff_frames = 0
+                            send_autocal_frames = 0
                         if reason_now in TAKEOFF_LAND_REASONS and thr_rate is not None:
                             thr_rate.reset()          # throttle target -> 1000: lets the ESP's slide-down run (see TAKEOFF_LAND_REASONS)
                         if reason_now in TAKEOFF_NOTICES:
@@ -1285,6 +1324,8 @@ def main() -> None:
                             st = "\033[1;31mKILL!!!\033[0m"
                         elif sflags_hud & STATUS_RC_HOLD:
                             st = "\033[1;33mRC HOLD\033[0m"
+                        elif sflags_hud & STATUS_AUTOCAL:
+                            st = "\033[1;36mAUTOCAL\033[0m"
                         elif sflags_hud & STATUS_TAKEOFF:
                             st = "\033[1;36mTAKEOFF\033[0m"
                         elif not (sflags_hud & STATUS_LINK_OK):

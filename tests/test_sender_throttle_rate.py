@@ -257,6 +257,7 @@ class FakeEsp:
         self.mode_id = 3
         self.reason = 1                    # the ModeReason code in the telemetry (1 = USER_REQ)
         self.takeoff = False               # STATUS_TAKEOFF in the telemetry
+        self.autocal = False               # STATUS_AUTOCAL in the telemetry (set together with takeoff by the calibration)
         self.armed = False                 # the ESP's own state, armed like flight_modes.hpp: ARM >= 1700 and throttle < 1050
         self.arm_events = 0                # how many times it armed (a re-arm after a link-loss disarm shows up here)
         self._last_rx: float | None = None
@@ -281,6 +282,8 @@ class FakeEsp:
             flags |= sender.STATUS_RC_HOLD
         if self.takeoff:
             flags |= sender.STATUS_TAKEOFF
+        if self.autocal:
+            flags |= sender.STATUS_AUTOCAL
         self._seq += 1
         fields = [
             flight_logger.FLIGHT_TELEM_MAGIC, self._seq, 1_000_000, 0, 20000, 0,

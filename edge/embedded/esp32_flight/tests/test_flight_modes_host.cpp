@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -68,6 +69,8 @@ struct Plant {
     float next_sample_t = 0.0f, sample_h = 0.058f, sample_ts = 0.0f;
     unsigned rng;
     float peak = 0.0f;
+    float g0 = 0.0f, lam = 0.40f;   // ground effect: thrust x (1 + g0 * exp(-(z - z0) / lam)); g0 = 0 -> none (the tests 34-46 plants)
+    float sag = 0.0f, age = 0.0f;   // battery sag: the hover throttle H grows by `sag` per second of plant time (0.0012 = +0.12 %/s)
     explicit Plant(float hover, unsigned seed = 1, float motor_lag = 0.06f) : H(hover), tau(motor_lag), rng(seed * 2654435761u + 1u) {}
     void advance(float thr_cmd, float t, float dt) {
         hist.push_back(z);
@@ -80,8 +83,10 @@ struct Plant {
             sample_ts = t;
         }
         thr_eff += (thr_cmd - thr_eff) * (1.0f - std::exp(-dt / tau));
-        const float u = std::max(0.0f, (thr_eff - 1000.0f) / (H - 1000.0f));
-        float a = 9.81f * (u * u - 1.0f);
+        age += dt;
+        const float u = std::max(0.0f, (thr_eff - 1000.0f) / (H * (1.0f + sag * age) - 1000.0f));
+        const float ge = 1.0f + g0 * std::exp(-std::max(0.0f, z - z0) / lam);
+        float a = 9.81f * (u * u * ge - 1.0f);
         if (z <= z0 && a < 0.0f) { a = 0.0f; v = 0.0f; z = z0; }
         v += a * dt;
         z += v * dt;
@@ -1718,6 +1723,494 @@ int main() {
     }
     std::printf("[PASS] 46. TAKEOFF outputs roll/pitch/yaw = 1500 whatever the (small) stick offsets\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (46/46) ===\n");
+    // ================= Automatic hover calibration (AUTOCAL): tests 47-55 =================
+    // The plants below have GROUND EFFECT (thrust x (1 + g0 * exp(-height / lam))): lift-off happens ~30..70 us below the hover at 0.4 m.
+    // The plants of the tests 34-46 have none, which is why test 34 passed while the real 12.12 flights sagged after the hand-off.
+    auto press_cal = [](Rig& r) { r.pin.req_mode = FlightMode::M1_HOVER; r.pin.flags |= kRcFlagAutoCal; };
+    auto true_hover_at = [](const Plant& p, float h) {
+        return 1000.0f + (p.H * (1.0f + p.sag * p.age) - 1000.0f) / std::sqrt(1.0f + p.g0 * std::exp(-(h - p.z0) / p.lam));
+    };
+    auto make_ge_plant = [](float H, float g0, float lam, unsigned seed, float lag, float delay, float sag = 0.0f) {
+        Plant p(H, seed, lag);
+        p.g0 = g0; p.lam = lam; p.delay = delay; p.sag = sag;
+        return p;
+    };
+    struct CalRun {
+        ModeReason end = ModeReason::BOOT;
+        bool started = false, saw_autocal = false, ended = false;
+        float t_end = 0.0f, min_z_in_control = 9.0f, peak = 0.0f, max_thr = 0.0f;
+        ModeStepOutput last{};
+    };
+    auto is_cal_end = [](ModeReason m) {
+        return m == ModeReason::CAL_COMPLETE || m == ModeReason::CAL_TIMEOUT || m == ModeReason::CAL_ABORT_HIGH ||
+               m == ModeReason::CAL_RESULT_BAD || m == ModeReason::TAKEOFF_TIMEOUT || m == ModeReason::TAKEOFF_ABORT_STICKS ||
+               m == ModeReason::TAKEOFF_ABORT_TILT || m == ModeReason::TAKEOFF_ABORT_ALT_LOST || m == ModeReason::TAKEOFF_ABORT_USER ||
+               m == ModeReason::TAKEOFF_ABORT_RC_HOLD;
+    };
+    // Steps the rig with the plant until the calibration ends (any reason in is_cal_end) or max_ticks. `inject(tick, z_true, o_prev)` runs
+    // before each step (it may spoil the sensor / the pilot input once the control phase has begun).
+    auto run_cal = [&](Rig& r, Plant& pl, int max_ticks, const std::function<void(int, float, const ModeStepOutput&)>& inject) {
+        CalRun c;
+        ModeStepOutput o{};
+        bool reached = false;                                   // the true height has been >= 0.20 m once: from then on a dip is a sag
+        float prev_thr = -1.0f;
+        for (int i = 0; i < max_ticks; ++i) {
+            pl.feed(r);
+            inject(i, pl.z, o);
+            o = r.step(0);
+            pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            if (i == 0) r.pin.flags &= static_cast<uint8_t>(~kRcFlagAutoCal);
+            if (o.reason == ModeReason::CAL_START) c.started = true;
+            if (o.autocal) {
+                c.saw_autocal = true;
+                assert(o.takeoff && o.active_mode == FlightMode::M3_NORMAL && o.armed);  // bit 15 only together with bit 14, in M3
+                c.max_thr = std::max(c.max_thr, static_cast<float>(o.crsf_ch[2]));
+                if (pl.z >= 0.20f) reached = true;
+                if (reached) c.min_z_in_control = std::min(c.min_z_in_control, pl.z);
+                // closed-loop phase: the throttle never moves faster than cal_slew_us_s (250 us/s = 5 us per 20 ms tick; +1 for the rounding)
+                if (reached && prev_thr >= 0.0f) assert(std::fabs(static_cast<float>(o.crsf_ch[2]) - prev_thr) <= 6.0f);
+                prev_thr = static_cast<float>(o.crsf_ch[2]);
+            } else if (c.saw_autocal) {
+                assert(!o.takeoff || o.reason != ModeReason::CAL_COMPLETE);
+            }
+            if (is_cal_end(o.reason) && (c.started || o.reason == ModeReason::TAKEOFF_TIMEOUT)) {
+                c.end = o.reason; c.ended = true; c.t_end = r.t; c.last = o; break;
+            }
+        }
+        c.peak = pl.peak;
+        return c;
+    };
+    const auto no_inject = [](int, float, const ModeStepOutput&) {};
+
+    // 47. The ground-effect plant reproduces the 12.12 failure of the PLAIN take-off (`t`): seed = ramp throttle - 30 us is below the hover at
+    //     0.4 m, AltitudeHold at 0.5x gain cannot make up for it, and the craft sinks back toward the floor after the hand-off.
+    {
+        Rig r;
+        Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 1u, 0.06f, 0.06f);
+        arm_on_floor(r);
+        press_takeoff(r);
+        ModeStepOutput o{};
+        float min_after = 9.0f, t_complete = -1.0f;
+        bool fault = false;
+        for (int i = 0; i < 1500; ++i) {
+            pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            if (i == 0) r.pin.flags &= static_cast<uint8_t>(~kRcFlagTakeoff);
+            if (o.reason == ModeReason::TAKEOFF_COMPLETE && t_complete < 0.0f) t_complete = r.t;
+            if (t_complete >= 0.0f && r.t > t_complete + 1.0f) min_after = std::min(min_after, pl.z);
+            if (o.alt_fail_hold || o.reason == ModeReason::ALT_FAIL_HOLD_1S) fault = true;
+        }
+        std::printf("    (plain take-off on the ground-effect plant, hover 1640 us OGE: minimum after the hand-off %.3f m, AltitudeHold fault: %s)\n",
+                    min_after, fault ? "yes" : "no");
+        assert(t_complete > 0.0f);
+        assert(fault || min_after < 0.20f);              // the 12.12 failure: sag and/or OUT_OF_RANGE fallback
+    }
+    std::printf("[PASS] 47. Plant check: the plain take-off sags / faults after the hand-off on a ground-effect plant (as on 12.12)\n");
+
+    // 48. AUTOCAL closed loop over hover 1580..1700 us (out of ground effect), ground effect g0 0.15..0.5, lam 0.3..0.7 m, motor lag 60/120 ms,
+    //     altimeter delay 40/120 ms, hover drift 0 / +0.12 %/s (battery sag): CAL_COMPLETE, peak < 0.66 m (tether 0.7 m), never back under 0.17 m once it has passed 0.20 m,
+    //     the measured hover within 15 us of the plant's true hover at 0.40 m, then M1 holds ~0.40 m for 8 s without a fault.
+    {
+        struct Ge { float g0, lam; };
+        int runs = 0;
+        float worst_peak = 0.0f, worst_min = 9.0f, worst_err = 0.0f, worst_t = 0.0f, worst_dev = 0.0f, max_thr_seen = 0.0f;
+        for (float H : {1580.0f, 1640.0f, 1700.0f}) {
+            for (Ge ge : {Ge{0.30f, 0.40f}, Ge{0.15f, 0.30f}, Ge{0.50f, 0.70f}}) {
+                for (float lag : {0.06f, 0.12f}) {
+                    for (float delay : {0.04f, 0.12f}) {
+                      for (float sag : {0.0f, 0.0012f}) {
+                        for (unsigned seed : {1u, 2u}) {
+                            Rig r;
+                            Plant pl = make_ge_plant(H, ge.g0, ge.lam, seed, lag, delay, sag);
+                            arm_on_floor(r);
+                            press_cal(r);
+                            const CalRun c = run_cal(r, pl, 2500, no_inject);
+                            assert(c.started && c.saw_autocal && c.ended && c.end == ModeReason::CAL_COMPLETE);
+                            assert(c.last.active_mode == FlightMode::M1_HOVER && c.last.armed && !c.last.takeoff && !c.last.autocal);
+                            assert(!c.last.alt_fail_hold && c.last.target_height_mm == 400);
+                            assert(c.peak < 0.66f && c.min_z_in_control > 0.17f);
+                            const float est = static_cast<float>(c.last.nvs_hover_pwm);   // the persisted value IS the measurement
+                            const float truth = true_hover_at(pl, 0.40f);
+                            assert(std::fabs(est - truth) <= 15.0f);
+                            assert(std::fabs(r.mgr.altitude_hold().hover_pwm() - est) < 0.6f && r.mgr.altitude_hold().calibrated());
+                            assert(!c.last.hover_from_nvs);
+                            ModeStepOutput o = c.last;
+                            float dev = 0.0f;
+                            for (int i = 0; i < 400; ++i) {                              // 8 s of M1 on the measured hover
+                                pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                                assert(o.active_mode == FlightMode::M1_HOVER && !o.alt_fail_hold && o.reason != ModeReason::ALT_FAIL_HOLD_1S);
+                                dev = std::max(dev, std::fabs(pl.z - 0.40f));
+                            }
+                            assert(dev < (sag > 0.0f ? 0.20f : 0.12f));      // with the +0.12 %/s drift AltitudeHold (0.5x) lags the hover a little
+                            worst_peak = std::max(worst_peak, c.peak);
+                            worst_min = std::min(worst_min, c.min_z_in_control);
+                            worst_err = std::max(worst_err, std::fabs(est - truth));
+                            worst_t = std::max(worst_t, c.t_end);
+                            worst_dev = std::max(worst_dev, dev);
+                            max_thr_seen = std::max(max_thr_seen, c.max_thr);
+                            ++runs;
+                        }
+                      }
+                    }
+                }
+            }
+        }
+        std::printf("    (%d closed-loop runs: peak <= %.2f m, minimum in the control phase %.2f m, |estimate - true hover| <= %.1f us, "
+                    "M1 deviation after <= %.3f m, ceiling reached %.0f us)\n", runs, worst_peak, worst_min, worst_err, worst_dev, max_thr_seen);
+    }
+    std::printf("[PASS] 48. AUTOCAL on ground-effect plants (hover 1580..1700, g0 .15-.5, lag 60/120 ms, delay 40/120 ms): CAL_COMPLETE, peak < 0.66 m, estimate within 15 us, M1 holds 0.40 m\n");
+
+
+    // 49. Start rules: the flag needs the M1 request and a rising edge; on the floor, armed, M3, throttle low, sticks centred, level.
+    //     Not armed -> nothing; in the air / throttle up / sticks / tilt / RC HOLD -> DENY_TAKEOFF; both flags together -> AUTOCAL;
+    //     the plain take-off flag / the M1 request alone stay a plain take-off (autocal bit 0).
+    {
+        { Rig r; arm_on_floor(r); press_cal(r); ModeStepOutput o = r.step(0);                  // the normal start
+          assert(o.reason == ModeReason::CAL_START && o.takeoff && o.autocal && o.active_mode == FlightMode::M3_NORMAL); }
+        { Rig r; arm_on_floor(r); r.pin.flags |= kRcFlagAutoCal; ModeStepOutput o = r.step(0);   // the flag without an M1 request
+          assert(o.reason == ModeReason::DENY_TAKEOFF && !o.takeoff && !o.autocal); }
+        { Rig r; r.slant_m = 0.040f; r.pin.req_mode = FlightMode::M3_NORMAL; r.step(0);          // disarmed: flag + M1 request -> nothing
+          r.pin.req_mode = FlightMode::M1_HOVER; r.pin.flags |= kRcFlagAutoCal;
+          ModeStepOutput o = r.step(0);
+          assert(!o.takeoff && !o.autocal && o.reason != ModeReason::CAL_START); }
+        { Rig r; arm_on_floor(r); r.slant_m = 0.482f; press_cal(r); ModeStepOutput o = r.step(0);   // in the air (0.50 m)
+          // (the existing no-hover-cal rule for the M1 request may speak last, as in test 38)
+          assert((o.reason == ModeReason::DENY_TAKEOFF || o.reason == ModeReason::DENY_NO_HOVER_CAL) && !o.autocal && !o.takeoff &&
+                 o.active_mode == FlightMode::M3_NORMAL && o.crsf_ch[2] == 1000); }
+        { Rig r; arm_on_floor(r); r.pin.raw_ch[2] = 1200; press_cal(r); ModeStepOutput o = r.step(0);  // throttle up
+          assert(o.reason == ModeReason::DENY_TAKEOFF && !o.autocal); }
+        { Rig r; arm_on_floor(r); r.pin.raw_ch[0] = 1600; press_cal(r); ModeStepOutput o = r.step(0);  // sticks off centre
+          assert(o.reason == ModeReason::DENY_TAKEOFF && !o.autocal); }
+        { Rig r; arm_on_floor(r); r.att.roll_deg = 25.0f; press_cal(r); ModeStepOutput o = r.step(0);  // not level
+          assert(o.reason == ModeReason::DENY_TAKEOFF && !o.autocal); }
+        { Rig r; arm_on_floor(r); press_cal(r); ModeStepOutput o = r.step(300);                  // STAGE1 RC HOLD
+          assert(!o.autocal && o.reason != ModeReason::CAL_START); }
+        { Rig r; arm_on_floor(r); press_cal(r); r.pin.flags |= kRcFlagTakeoff; ModeStepOutput o = r.step(0);   // both flags: AUTOCAL wins
+          assert(o.reason == ModeReason::CAL_START && o.autocal); }
+        { Rig r; arm_on_floor(r); press_takeoff(r); ModeStepOutput o = r.step(0);                // the plain take-off stays plain
+          assert(o.reason == ModeReason::TAKEOFF_START && o.takeoff && !o.autocal); }
+        { Rig r; arm_on_floor(r); r.pin.req_mode = FlightMode::M1_HOVER; ModeStepOutput o = r.step(0);   // M1 request alone = plain take-off
+          assert(o.reason == ModeReason::TAKEOFF_START && o.takeoff && !o.autocal); }
+        { Rig r; r.slant_m = 0.040f; r.pin.req_mode = FlightMode::M3_NORMAL; r.pin.flags |= kRcFlagAutoCal;   // flag HIGH before arming: no edge later
+          r.step(0); r.pin.raw_ch[4] = 1900; r.pin.raw_ch[2] = 1000; r.step(0); ModeStepOutput o = r.step(0);
+          assert(o.armed && !o.takeoff);
+          r.pin.req_mode = FlightMode::M1_HOVER;                                               // M1 request edge with the stale flag: plain take-off at most
+          o = r.step(0);
+          assert(!o.autocal); }
+    }
+    std::printf("[PASS] 49. AUTOCAL start: M1 request + rising edge + armed M3 on the floor; every other case refused / plain take-off / both flags -> AUTOCAL\n");
+
+    // 50. Aborts in the closed-loop phase (after the hand-off, plant at the calibration's climb): stick, tilt 46, M3 request, STAGE1 RC HOLD, altimeter
+    //     lost 0.4 s -> M3, still armed, throttle slides down <= 300 us/s, NVS untouched, the held flag does not restart it; KILL / STAGE2 disarm.
+    {
+        enum Fault { STICK, TILT, M3REQ, HOLD, ALTLOST, KILL, STAGE2 };
+        for (Fault f : {STICK, TILT, M3REQ, HOLD, ALTLOST, KILL, STAGE2}) {
+            Rig r;
+            Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 3u, 0.06f, 0.06f);
+            arm_on_floor(r);
+            press_cal(r);
+            ModeStepOutput o{};
+            int armed_at = -1;
+            for (int i = 0; i < 1500 && armed_at < 0; ++i) {                                   // up to the closed-loop phase at ~0.30 m
+                pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                if (i == 0) r.pin.flags &= static_cast<uint8_t>(~kRcFlagAutoCal);
+                if (o.autocal && pl.z >= 0.30f) armed_at = i;
+            }
+            assert(armed_at > 0 && o.autocal);
+            const float thr_before = static_cast<float>(o.crsf_ch[2]);
+            ModeReason want = ModeReason::BOOT;
+            uint32_t silence = 0;
+            switch (f) {
+                case STICK:   r.pin.raw_ch[0] = 1560; want = ModeReason::TAKEOFF_ABORT_STICKS; break;
+                case TILT:    r.att.roll_deg = 46.0f; want = ModeReason::TAKEOFF_ABORT_TILT; break;
+                case M3REQ:   r.pin.req_mode = FlightMode::M3_NORMAL; want = ModeReason::TAKEOFF_ABORT_USER; break;
+                case HOLD:    silence = 300; want = ModeReason::TAKEOFF_ABORT_RC_HOLD; break;
+                case ALTLOST: r.sample_valid = false; want = ModeReason::TAKEOFF_ABORT_ALT_LOST; break;
+                case KILL:    r.pin.flags |= kRcFlagKill; want = ModeReason::KILL_SWITCH; break;
+                case STAGE2:  silence = 900; want = ModeReason::LINK_LOSS_DISARM; break;
+            }
+            bool seen = false;
+            float prev = thr_before, worst_drop = 0.0f;
+            for (int i = 0; i < 60 && !seen; ++i) {
+                pl.feed(r); o = r.step(silence); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                if (o.reason == want) seen = true;
+                prev = static_cast<float>(o.crsf_ch[2]);
+            }
+            assert(seen);
+            assert(!o.autocal && !o.takeoff && o.nvs_hover_pwm == 0 && !o.alt_fail_hold);
+            if (f == KILL) { assert(o.kill_latched && !o.armed); continue; }
+            if (f == STAGE2) { assert(!o.armed && !o.kill_latched); continue; }
+            assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+            if (f == HOLD) { assert(o.rc_hold); continue; }                                     // STAGE1 slides the throttle by its own rule
+            r.sample_valid = true;
+            for (int i = 0; i < 40; ++i) {                                                     // the slide: <= 300 us/s = 6 us per 20 ms tick
+                pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                const float now = static_cast<float>(o.crsf_ch[2]);
+                worst_drop = std::max(worst_drop, prev - now);
+                assert(now <= prev + 0.5f);
+                prev = now;
+            }
+            assert(worst_drop <= 6.5f && !o.autocal && o.active_mode == FlightMode::M3_NORMAL);
+            (void)thr_before;
+        }
+    }
+    std::printf("[PASS] 50. AUTOCAL aborts (sticks / tilt 46 / M3 request / RC HOLD / altimeter lost / KILL / STAGE2): M3 or disarm, slide <= 300 us/s, NVS untouched\n");
+
+    // 51. The calibration's own failures end in M3 with a slide-down and NOTHING written to NVS:
+    //     height > 0.62 m (CAL_ABORT_HIGH), the throttle stuck at the ceiling (a height that never rises: CAL_TIMEOUT),
+    //     no steady window within cal_timeout_s (CAL_TIMEOUT), a result outside the sane range (CAL_RESULT_BAD, both ends).
+    {
+        auto expect_end = [&](const chong_fly::config::FlightHardwareConfig& hw, ModeReason want,
+                              const std::function<void(int, float, const ModeStepOutput&, Rig&)>& spoil) -> CalRun {
+            Rig r;
+            r = Rig();                                                                         // (default-constructed manager = default config)
+            FlightModeManager mgr_custom(hw);
+            r.mgr = mgr_custom;
+            Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 4u, 0.06f, 0.06f);
+            arm_on_floor(r);
+            press_cal(r);
+            const CalRun c = run_cal(r, pl, 3000, [&](int i, float z, const ModeStepOutput& o) { spoil(i, z, o, r); });
+            assert(c.started && c.ended && c.end == want);
+            assert(!c.last.autocal && !c.last.takeoff && c.last.armed && c.last.active_mode == FlightMode::M3_NORMAL);
+            assert(c.last.nvs_hover_pwm == 0 && !r.mgr.altitude_hold().calibrated());
+            float prev = static_cast<float>(c.last.crsf_ch[2]);
+            ModeStepOutput o = c.last;
+            for (int i = 0; i < 30; ++i) {                                                      // slide-down
+                pl.feed(r); r.sample_valid = true; o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+                const float now = static_cast<float>(o.crsf_ch[2]);
+                assert(now <= prev + 0.5f && prev - now <= 6.5f);
+                prev = now;
+            }
+            assert(prev < static_cast<float>(c.last.crsf_ch[2]) || c.last.crsf_ch[2] <= 1100);
+            return c;
+        };
+        const chong_fly::config::FlightHardwareConfig base = chong_fly::config::kDefaultFlightConfig;
+        // (a) the sensor jumps to 0.64 m once the craft is climbing -> CAL_ABORT_HIGH
+        expect_end(base, ModeReason::CAL_ABORT_HIGH, [](int, float z, const ModeStepOutput& o, Rig& r) {
+            if (o.autocal && z >= 0.25f) r.slant_m = 0.64f - 0.018f + 0.02f;
+        });
+        // (b) the altimeter freezes at 0.25 m: the regulator raises the throttle to the ceiling -> CAL_TIMEOUT after 2.5 s there
+        {
+            float t_spoil = -1.0f;
+            const CalRun c = expect_end(base, ModeReason::CAL_TIMEOUT, [&t_spoil](int, float z, const ModeStepOutput& o, Rig& r) {
+                if (o.autocal && z >= 0.25f) { r.slant_m = 0.25f - 0.018f; if (t_spoil < 0.0f) t_spoil = r.t; }
+            });
+            // the 2.5 s at the ceiling cut the run, not the 25 s timeout: the integrator (search 30 us/s) needs several seconds to reach it
+            std::printf("    (frozen altimeter at 0.25 m: CAL_TIMEOUT %.1f s after the freeze)\n", c.t_end - t_spoil);
+            assert(t_spoil > 0.0f && c.t_end - t_spoil < 12.0f);
+        }
+        // (c) no steady window within cal_timeout_s (shorter than the 2.5 s window itself) -> CAL_TIMEOUT
+        { chong_fly::config::FlightHardwareConfig hw = base; hw.cal_timeout_s = 2.0f;
+          expect_end(hw, ModeReason::CAL_TIMEOUT, [](int, float, const ModeStepOutput&, Rig&) {}); }
+        // (d) result below / above the believable range -> CAL_RESULT_BAD
+        { chong_fly::config::FlightHardwareConfig hw = base; hw.cal_result_min_us = 1800.0f;
+          expect_end(hw, ModeReason::CAL_RESULT_BAD, [](int, float, const ModeStepOutput&, Rig&) {}); }
+        { chong_fly::config::FlightHardwareConfig hw = base; hw.cal_result_cap_margin_us = 400.0f;
+          expect_end(hw, ModeReason::CAL_RESULT_BAD, [](int, float, const ModeStepOutput&, Rig&) {}); }
+    }
+    // 51e. Every steady-window criterion is APPLIED: made unreachable one by one, the run ends in CAL_TIMEOUT instead of CAL_COMPLETE
+    {
+        const chong_fly::config::FlightHardwareConfig base = chong_fly::config::kDefaultFlightConfig;
+        for (int k = 0; k < 5; ++k) {
+            chong_fly::config::FlightHardwareConfig hw = base;
+            switch (k) {
+                case 0: hw.cal_h_pp_m = 0.0005f; break;       // height peak-to-peak
+                case 1: hw.cal_thr_pp_us = 0.01f; break;      // throttle peak-to-peak
+                case 2: hw.cal_h_net_m = 1e-6f; break;        // net drift of the height
+                case 3: hw.cal_h_mean_m = 1e-6f; break;       // mean height vs the target
+                default: hw.cal_capture_m = 1e-6f; break;     // the window only runs inside the capture band
+            }
+            Rig r;
+            r.mgr = FlightModeManager(hw);
+            Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 4u, 0.06f, 0.06f);
+            arm_on_floor(r);
+            press_cal(r);
+            const CalRun c = run_cal(r, pl, 3000, no_inject);
+            assert(c.started && c.ended && c.end == ModeReason::CAL_TIMEOUT && c.last.nvs_hover_pwm == 0);
+        }
+    }
+    std::printf("[PASS] 51. AUTOCAL failures (height > 0.62 m, throttle stuck at the ceiling, no window in time, result out of range): M3, slide-down, NVS untouched\n");
+
+    // 52. A stored (stale) hover calibration does not bias the run: the ramp keeps the uncalibrated ceiling 1750 us (not min(1800, cal+200)) and the
+    //     result replaces the stored value in NVS (nvs_hover_pwm) - it is NOT the stored 1613.
+    {
+        { Rig r;                                                                               // a plant that never lifts: the ramp ends at the ceiling
+          arm_on_floor(r, true);                                                               // hover_cal 1613 stored
+          press_cal(r);
+          ModeStepOutput o{}; float max_thr = 0.0f; bool timeout = false;
+          for (int i = 0; i < 700 && !timeout; ++i) {
+              o = r.step(0);
+              if (i == 0) r.pin.flags &= static_cast<uint8_t>(~kRcFlagAutoCal);
+              max_thr = std::max(max_thr, static_cast<float>(o.crsf_ch[2]));
+              if (o.reason == ModeReason::TAKEOFF_TIMEOUT) timeout = true;
+          }
+          assert(timeout && max_thr <= 1750.5f && max_thr >= 1749.0f);
+          assert(o.nvs_hover_pwm == 1613);                                                     // an aborted calibration leaves the stored value alone
+        }
+        { Rig r;
+          Plant pl = make_ge_plant(1540.0f, 0.30f, 0.40f, 5u, 0.06f, 0.06f);                   // true hover at 0.4 m ~1500
+          arm_on_floor(r, true);
+          press_cal(r);
+          const CalRun c = run_cal(r, pl, 2500, no_inject);
+          assert(c.ended && c.end == ModeReason::CAL_COMPLETE);
+          const float truth = true_hover_at(pl, 0.40f);
+          assert(c.last.nvs_hover_pwm != 1613 && std::fabs(static_cast<float>(c.last.nvs_hover_pwm) - truth) <= 15.0f);
+          assert(c.max_thr < 1700.0f);
+        }
+    }
+    // 52b. A hover loaded from NVS at boot is flagged (status bit 12); the measurement replaces it and the flag goes away
+    {
+        Rig r;
+        Plant pl = make_ge_plant(1540.0f, 0.30f, 0.40f, 5u, 0.06f, 0.06f);
+        r.mgr.load_nvs_hover_pwm(1613);
+        ModeStepOutput o = arm_on_floor(r);
+        assert(o.hover_from_nvs && o.nvs_hover_pwm == 1613);
+        press_cal(r);
+        const CalRun c = run_cal(r, pl, 2500, no_inject);
+        assert(c.ended && c.end == ModeReason::CAL_COMPLETE && !c.last.hover_from_nvs && c.last.nvs_hover_pwm != 1613);
+    }
+    std::printf("[PASS] 52. AUTOCAL ignores a stored hover: ceiling 1750 us, the new measurement replaces it\n");
+
+    // 53. SET_HOVER / CLEAR_HOVER during the calibration are ignored (locked like in every take-off); the result is the calibration's, not the flag's.
+    {
+        Rig r;
+        Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 6u, 0.06f, 0.06f);
+        arm_on_floor(r);
+        press_cal(r);
+        bool tried = false;
+        const CalRun c = run_cal(r, pl, 2500, [&](int i, float z, const ModeStepOutput& o) {
+            if (o.autocal && z >= 0.25f) {
+                tried = true;
+                r.pin.flags |= static_cast<uint8_t>(((i / 25) % 2) ? kRcFlagSetHoverPwm : kRcFlagClearHoverPwm);
+                r.pin.hover_cal_pwm = 1300;
+            }
+        });
+        assert(tried && c.ended && c.end == ModeReason::CAL_COMPLETE);
+        assert(std::fabs(static_cast<float>(c.last.nvs_hover_pwm) - true_hover_at(pl, 0.40f)) <= 15.0f);
+    }
+    std::printf("[PASS] 53. SET_HOVER / CLEAR_HOVER are locked while the calibration runs\n");
+
+    // 54. NVS timing: the measurement is live in RAM (AltitudeHold) and in nvs_hover_pwm at CAL_COMPLETE; disarming keeps it (main.cpp writes the NVS
+    //     only while disarmed); a later plain take-off with this stored value still takes the old seed path (unchanged behaviour).
+    {
+        Rig r;
+        Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 7u, 0.06f, 0.06f);
+        arm_on_floor(r);
+        press_cal(r);
+        const CalRun c = run_cal(r, pl, 2500, no_inject);
+        assert(c.ended && c.end == ModeReason::CAL_COMPLETE);
+        const uint16_t est = c.last.nvs_hover_pwm;
+        assert(est > 0 && c.last.hover_from_nvs == false);
+        r.pin.raw_ch[4] = 1000;                                                                // pilot disarms
+        ModeStepOutput o{};
+        for (int i = 0; i < 5; ++i) { pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s); }
+        assert(!o.armed && o.nvs_hover_pwm == est);
+    }
+    std::printf("[PASS] 54. AUTOCAL result: live in RAM at CAL_COMPLETE, nvs_hover_pwm keeps it through the disarm (NVS write happens only when disarmed)\n");
+
+    // 55. Flow drift damping in the closed-loop phase (same law and +-3 deg limit as M1): a forward flow of ~0.24 m/s produces a counter-trim on pitch
+    //     (PWM < 1500, the same sign as M1's law; never beyond the 3 deg = 156 us limit, roll untouched); during the ramp roll / pitch stay at 1500 (test 46 for the plain take-off).
+    {
+        Rig r;
+        Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 8u, 0.06f, 0.06f);
+        arm_on_floor(r);
+        press_cal(r);
+        r.flow.valid = true;
+        int ramp_ticks = 0, ctl_ticks_with_trim = 0, ctl_ticks = 0;
+        ModeStepOutput o{};
+        for (int i = 0; i < 2500; ++i) {
+            pl.feed(r);
+            r.flow.flow_x_rads = (o.autocal && pl.z >= 0.25f) ? 0.8f : 0.0f;                 // 0.8 rad/s * ~0.3 m = ~0.24 m/s
+            o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            if (i == 0) r.pin.flags &= static_cast<uint8_t>(~kRcFlagAutoCal);
+            if (o.autocal && pl.z < 0.15f) { ++ramp_ticks; assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500); }
+            if (o.autocal && pl.z >= 0.25f) {
+                ++ctl_ticks;
+                if (o.crsf_ch[1] != 1500) ++ctl_ticks_with_trim;
+                assert(o.crsf_ch[0] == 1500);                                          // no lateral flow: no roll trim
+                assert(o.crsf_ch[1] <= 1500 && o.crsf_ch[1] >= 1500 - 157);            // forward flow -> pitch PWM below 1500 (M1's sign), <= 3 deg (= 156 us at the 25 deg limit)
+            }
+            if (o.reason == ModeReason::CAL_COMPLETE) break;
+        }
+        assert(ramp_ticks > 10 && ctl_ticks > 20 && ctl_ticks_with_trim > 10);
+    }
+    std::printf("[PASS] 55. Closed-loop phase applies the M1 optical-flow drift trim (pitch trimmed against a forward flow); the ramp stays at 1500\n");
+
+    // 56. A calibration after an earlier ALT_FAIL flight (armed throughout, fault latched in AltitudeHold): the old state does not leak into the
+    //     M1 that follows (no fault, holds ~0.40 m).
+    {
+        Rig r;
+        Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 9u, 0.06f, 0.06f);
+        arm_on_floor(r, true);                           // hover_cal 1613
+        r.slant_m = 0.482f; r.pin.req_mode = FlightMode::M1_HOVER;
+        ModeStepOutput o{};
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        assert(o.active_mode == FlightMode::M1_HOVER);
+        r.sample_valid = false;                           // altimeter lost in the air: ALT_FAIL_HOLD_1S -> M3
+        for (int i = 0; i < 120 && o.active_mode == FlightMode::M1_HOVER; ++i) o = r.step(0);
+        for (int i = 0; i < 70; ++i) o = r.step(0);
+        assert(o.active_mode == FlightMode::M3_NORMAL && o.alt_fail_manual_latch);
+        r.sample_valid = true; r.slant_m = 0.040f;       // back on the floor, still armed
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        for (int i = 0; i < 100; ++i) o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        press_cal(r);
+        const CalRun c = run_cal(r, pl, 2500, no_inject);
+        assert(c.started && c.ended && c.end == ModeReason::CAL_COMPLETE && !c.last.alt_fail_hold && !c.last.alt_fail_manual_latch);
+        o = c.last;
+        for (int i = 0; i < 250; ++i) {                  // 5 s of M1 on the measured hover: no fault
+            pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            assert(o.active_mode == FlightMode::M1_HOVER && !o.alt_fail_hold && o.reason != ModeReason::ALT_FAIL_HOLD_1S);
+        }
+    }
+    std::printf("[PASS] 56. AUTOCAL after an earlier ALT_FAIL flight: the latched fault does not leak into the new M1\n");
+
+    // 57. The steady window RESTARTS when the height leaves the capture band: from the moment the climb passes 0.30 m the altimeter reads exactly
+    //     0.40 m, except for a 0.3 s excursion to 0.52 m (outside the 0.08 m band) after the window has been running ~1.2 s.
+    //     No completion before a full NEW 2.5 s window after it.
+    {
+        Rig r;
+        Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 10u, 0.06f, 0.06f);
+        arm_on_floor(r);
+        press_cal(r);
+        float t0 = -1.0f;
+        const CalRun c = run_cal(r, pl, 2500, [&](int, float z, const ModeStepOutput& o) {
+            if (t0 < 0.0f && o.autocal && z >= 0.30f) t0 = r.t;
+            if (t0 >= 0.0f) {
+                const float dt = r.t - t0;
+                r.slant_m = ((dt >= 3.0f && dt < 3.3f) ? 0.52f : 0.40f) - 0.018f;
+            }
+        });
+        assert(t0 > 0.0f && c.ended && c.end == ModeReason::CAL_COMPLETE);
+        std::printf("    (window restarted by a 0.3 s excursion: completed %.2f s after its end)\n", c.t_end - (t0 + 3.3f));
+        assert(c.t_end - (t0 + 3.3f) >= 2.45f);          // a full window after the excursion (2.5 s); the reference reaches 0.40 m only ~1.8 s after t0
+    }
+    std::printf("[PASS] 57. AUTOCAL steady window restarts after an excursion out of the capture band\n");
+
+    // 58. The measurement is the MEAN throttle of the window, not its last value: a 2 Hz +-0.03 m ripple on the altimeter (exactly 5 cycles in the
+    //     2.5 s window, height peak-to-peak ~0.07 m with the noise, inside the 0.09 m limit) makes the throttle ripple too; the mean stays on the true hover.
+    {
+        float worst = 0.0f;
+        int runs = 0;
+        for (unsigned seed : {1u, 2u, 3u, 4u}) {
+            Rig r;
+            Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, seed, 0.06f, 0.06f);
+            arm_on_floor(r);
+            press_cal(r);
+            float t0 = -1.0f;
+            const CalRun c = run_cal(r, pl, 2500, [&](int, float z, const ModeStepOutput& o) {
+                if (t0 < 0.0f && o.autocal && z >= 0.30f) t0 = r.t;
+                if (t0 >= 0.0f) r.slant_m += 0.03f * std::sin(6.2831853f * 2.0f * (r.t - t0));
+            });
+            if (!(c.ended && c.end == ModeReason::CAL_COMPLETE)) continue;   // (a run without a steady window is not counted; two must complete)
+            const float err = std::fabs(static_cast<float>(c.last.nvs_hover_pwm) - true_hover_at(pl, 0.40f));
+            worst = std::max(worst, err);
+            ++runs;
+        }
+        std::printf("    (ripple runs completed: %d of 4, worst |estimate - true hover| = %.1f us)\n", runs, worst);
+        assert(runs >= 2 && worst <= 6.0f);
+    }
+    std::printf("[PASS] 58. AUTOCAL estimate = window mean (stays within 6 us of the true hover under a 2 Hz +-0.03 m altimeter ripple)\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (58/58) ===\n");
     return 0;
 }

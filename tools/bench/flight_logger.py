@@ -90,6 +90,11 @@ REASON_NAMES = {
     19: "DENY_TAKEOFF",
     20: "TAKEOFF_ABORT_USER",
     21: "TAKEOFF_ABORT_RC_HOLD",
+    22: "CAL_START",
+    23: "CAL_COMPLETE",
+    24: "CAL_TIMEOUT",
+    25: "CAL_ABORT_HIGH",
+    26: "CAL_RESULT_BAD",
 }
 
 
@@ -172,6 +177,7 @@ def decode_telem(data: bytes, rx_mono_us: int) -> dict | None:
         "armed": int(bool(f[9] & 0x01)),
         "rc_hold": int(bool(f[9] & (1 << 13))),  # ARMED and held by the STAGE1 RC failsafe
         "takeoff": int(bool(f[9] & (1 << 14))),  # auto take-off ramp in progress (the ESP owns the throttle, active mode M3)
+        "autocal": int(bool(f[9] & (1 << 15))),  # ... and it is the automatic hover calibration (takeoff is 1 too)
         "hover_cal_pwm": f[10],
         "hover_cal_src": ("NVS" if (f[9] & (1 << 12)) else "sender") if (f[9] & (1 << 7)) else "none",
         "hover_est_pwm": f[11],

@@ -40,18 +40,20 @@ assert AUTO_SETPOINT.size == 18
 MODE_COLORS = {0: "#8a8a8a", 1: "#1baf7a", 2: "#2a9bb5", 3: "#2a78d6", 4: "#c0392b", 5: "#7c4dcc"}
 MODE_NAMES = {0: "M0", 1: "M1 HOVER", 2: "M2 CALM", 3: "M3", 4: "M4", 5: "M5 AUTO"}
 C_TAKEOFF = "#e08a00"
+C_AUTOCAL = "#b5651d"
 C_DISARMED = "#b9b9b9"
 C_HOLD = "#d4b000"
 C_KILL = "#c0392b"
 
 # Причини, які варто підписати на смузі (інші — лише коли змінюються на «цікаві»)
-NOTABLE = ("TAKEOFF", "DENY_TAKEOFF", "ALT_FAIL", "AUTO_LEASE_EXPIRED", "KILL_SWITCH", "LINK_LOSS_DISARM", "TILT_OVER_60_DISARM",
+NOTABLE = ("TAKEOFF", "CAL_", "DENY_TAKEOFF", "ALT_FAIL", "AUTO_LEASE_EXPIRED", "KILL_SWITCH", "LINK_LOSS_DISARM", "TILT_OVER_60_DISARM",
            "STICK_OVERRIDE_TO_M2")
 
 STATUS_ARMED = 1 << 0
 STATUS_KILL = 1 << 1
 STATUS_RC_HOLD = 1 << 13
 STATUS_TAKEOFF = 1 << 14
+STATUS_AUTOCAL = 1 << 15
 
 FLOAT_COLS = ("host_ts_s", "seq", "mode_id", "status_flags", "hover_cal_pwm", "target_height_mm", "alt_age_ms", "flow_age_ms",
               "tof_age_ms", "alt_height_m", "alt_vz_mps", "crsf_r", "crsf_p", "crsf_t", "crsf_y", "gp_thr_us", "rc_gap_ms",
@@ -80,6 +82,7 @@ def load_csv(path: str | Path) -> dict:
     d["kill"] = [int(v) & STATUS_KILL != 0 if not math.isnan(v) else False for v in d["status_flags"]]
     d["rc_hold"] = [int(v) & STATUS_RC_HOLD != 0 if not math.isnan(v) else False for v in d["status_flags"]]
     d["takeoff"] = [int(v) & STATUS_TAKEOFF != 0 if not math.isnan(v) else False for v in d["status_flags"]]
+    d["autocal"] = [int(v) & STATUS_AUTOCAL != 0 if not math.isnan(v) else False for v in d["status_flags"]]
     d["n"] = len(rows)
     return d
 
@@ -135,6 +138,8 @@ def segments(d: dict) -> list[tuple[float, float, str, str]]:
             return "KILL", C_KILL
         if not d["armed"][i]:
             return "DISARM", C_DISARMED
+        if d["autocal"][i]:
+            return "AUTOCAL", C_AUTOCAL
         if d["takeoff"][i]:
             return "TAKEOFF", C_TAKEOFF
         if d["rc_hold"][i]:
@@ -221,7 +226,7 @@ def build_figure(d: dict, brain: dict | None, *, dark: bool, size=(13.0, 9.0)):
             a_m.text((t0 + t1) / 2, 0.33, lab, ha="center", va="center", fontsize=7, color="#101010", clip_on=True)
     for k, (te, r) in enumerate(reason_events(d)):
         for ax in (a_h, a_m):
-            ax.axvline(te, color=C_TAKEOFF if "TAKEOFF" in r else C_KILL, lw=0.8, ls=":")
+            ax.axvline(te, color=C_AUTOCAL if r.startswith("CAL_") else (C_TAKEOFF if "TAKEOFF" in r else C_KILL), lw=0.8, ls=":")
         a_m.text(te, 0.68 + 0.14 * (k % 2), r.replace("TAKEOFF_", "TO_"), rotation=0, fontsize=6.5, va="bottom", ha="left", color=fg,
                  clip_on=True)                               # підписи через один на двох висотах: не злипаються
     a_m.set_ylabel("режим")
@@ -273,7 +278,7 @@ def hud_text(d: dict, i: int) -> str:
     def v(key, fmt):
         x = d[key][i]
         return "-" if math.isnan(x) else fmt.format(x)
-    lab = "KILL" if d["kill"][i] else ("DISARM" if not d["armed"][i] else ("TAKEOFF" if d["takeoff"][i] else ("RC HOLD" if d["rc_hold"][i] else d["mode"][i])))
+    lab = "KILL" if d["kill"][i] else ("DISARM" if not d["armed"][i] else ("AUTOCAL" if d["autocal"][i] else "TAKEOFF" if d["takeoff"][i] else ("RC HOLD" if d["rc_hold"][i] else d["mode"][i])))
     return f"{lab:<9} {d['reason'][i]:<24} z={v('alt_height_m', '{:4.2f}')} м  газ={v('crsf_t', '{:4.0f}')}  t={d['t'][i]:6.1f} с"
 
 
