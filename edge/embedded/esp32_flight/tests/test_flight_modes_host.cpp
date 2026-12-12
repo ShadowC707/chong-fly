@@ -2110,7 +2110,10 @@ int main() {
     // 55. Flow drift damping in the closed-loop phase (same law and +-3 deg limit as M1): a forward flow of ~0.24 m/s produces a counter-trim on pitch
     //     (PWM < 1500, the same sign as M1's law; never beyond the 3 deg = 156 us limit, roll untouched); during the ramp roll / pitch stay at 1500 (test 46 for the plain take-off).
     {
+        chong_fly::config::FlightHardwareConfig hw = chong_fly::config::kDefaultFlightConfig;
+        hw.cal_flow_trim = true;                          // the switch is OFF by default; this test is for ON
         Rig r;
+        r.mgr = FlightModeManager(hw);
         Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 8u, 0.06f, 0.06f);
         arm_on_floor(r);
         press_cal(r);
@@ -2133,12 +2136,10 @@ int main() {
         }
         assert(ramp_ticks > 10 && ctl_ticks > 20 && ctl_ticks_with_trim > 10);
     }
-    // 55b. cal_flow_trim = false: roll / pitch / yaw stay 1500 through the whole calibration, with the same flow input
+    // 55b. DEFAULT config (cal_flow_trim = false, the user's decision 12.12): roll / pitch / yaw stay 1500 through the whole calibration, with a flow input
     {
-        chong_fly::config::FlightHardwareConfig hw = chong_fly::config::kDefaultFlightConfig;
-        hw.cal_flow_trim = false;
+        assert(chong_fly::config::kDefaultFlightConfig.cal_flow_trim == false);
         Rig r;
-        r.mgr = FlightModeManager(hw);
         Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 8u, 0.06f, 0.06f);
         arm_on_floor(r);
         press_cal(r);
@@ -2155,7 +2156,7 @@ int main() {
         }
         assert(ctl_ticks > 20 && o.reason == ModeReason::CAL_COMPLETE);
     }
-    std::printf("[PASS] 55. Closed-loop phase applies the M1 optical-flow drift trim (pitch trimmed against a forward flow); the ramp stays at 1500\n");
+    std::printf("[PASS] 55. cal_flow_trim = true applies the M1 optical-flow drift trim (pitch trimmed against a forward flow), the ramp stays at 1500; the DEFAULT (false) keeps 1500\n");
 
     // 56. A calibration after an earlier ALT_FAIL flight (armed throughout, fault latched in AltitudeHold): the old state does not leak into the
     //     M1 that follows (no fault, holds ~0.40 m).
