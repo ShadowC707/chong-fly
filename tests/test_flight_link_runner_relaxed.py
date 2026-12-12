@@ -1,4 +1,5 @@
 """Runner `--relaxed-budgets` (adapter AND bridge budgets, in memory only) and the runner's stop reasons / silence warnings."""
+import errno
 import hashlib
 import io
 import json
@@ -7,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 import signal
 import socket
+import sys
 import threading
 import time
 
@@ -149,6 +151,7 @@ def test_a_crash_is_reported_with_its_cause_the_summary_is_still_written_and_it_
     assert 'STOPPED: EXCEPTION RuntimeError: boom in the brain' in captured.err
     summary = json.loads(captured.out[captured.out.index('{'):])
     assert summary['stop_reason'].startswith('EXCEPTION RuntimeError') and 'journal' in summary          # the shutdown path still ran
+    assert 'EXCEPTION RuntimeError: boom in the brain' in (tmp_path/'j'/'stop_reason.txt').read_text(encoding='utf-8')   # and the reason is on disk
 
 
 def test_ctrl_c_is_reported(monkeypatch, capsys):
@@ -193,3 +196,50 @@ def test_silence_warnings_first_frame_stall_and_resume():
     assert 'no telemetry for' in text and 'last seq 1000' in text
     assert 'telemetry resumed after' in text
     assert runner.frames == 2 and runner.last_seq == 1001
+
+
+class _DeadTty:
+    """What stdout / stderr become after the terminal is closed: every write fails with EIO."""
+    def write(self, text): raise OSError(errno.EIO, 'Input/output error')
+    def flush(self): raise OSError(errno.EIO, 'Input/output error')
+    def isatty(self): return False
+
+
+@pytest.mark.skipif(not hasattr(signal, 'SIGHUP'), reason='POSIX signals')
+def test_closed_terminal_sighup_still_writes_the_reason_and_closes_the_journal(monkeypatch, tmp_path):
+    """The 12.12 symptom (a cfraw without session.json.gz) happens when the shutdown prints to a dead terminal: the reason must reach the disk first."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); probe.bind(('127.0.0.1', 0)); port = probe.getsockname()[1]; probe.close()
+    frames = _datagrams(60, 0.010, 0.010)
+    journal_dir = tmp_path/'journal'
+    stop_sending = threading.Event()
+
+    def feed():
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            time.sleep(0.3)
+            for _, data in frames:
+                if stop_sending.is_set(): break
+                tx.sendto(data, ('127.0.0.1', port)); time.sleep(0.02)
+        finally:
+            tx.close()
+
+    def hang_up():                                                  # the terminal dies, then the kernel sends SIGHUP
+        dead = _DeadTty()
+        monkeypatch.setattr(sys, 'stderr', dead); monkeypatch.setattr(sys, 'stdout', dead)
+        os.kill(os.getpid(), signal.SIGHUP)
+    feeder, timer = threading.Thread(target=feed), threading.Timer(1.2, hang_up)
+    feeder.start(); timer.start()
+    try:
+        main(['--duration', '20', '--journal-dir', str(journal_dir), '--listen', f'127.0.0.1:{port}', '--esp', '127.0.0.1:9'])
+    finally:
+        stop_sending.set(); timer.cancel(); feeder.join()
+    reason = (journal_dir/'stop_reason.txt').read_text(encoding='utf-8')
+    assert 'STOPPED: signal SIGHUP' in reason and 'telemetry frames' in reason and 'last seq 10' in reason
+    assert (journal_dir/'session.json.gz').exists() and (journal_dir/'session.cfraw').exists()     # the journal was closed although every print failed
+
+
+def test_a_dead_tty_during_the_loop_does_not_crash_the_runner():
+    log = _DeadTty()
+    core = FlightLinkCore(CoreConfig())
+    runner = UdpRunner(core, listen=('127.0.0.1', 0), esp=('127.0.0.1', 9), log=log, stall_warn_s=0.1, first_frame_warn_s=0.1)
+    assert runner.run(0.5) == 'duration reached'                      # the warnings fail to print; the loop carries on

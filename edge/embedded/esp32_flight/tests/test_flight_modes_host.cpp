@@ -2368,13 +2368,13 @@ int main() {
         const float drop_tc = std::ceil((r.t + 0.30f) * 30.0f) / 30.0f;
         float max_age = 0.0f;
         for (int i = 0; i < 80; ++i) {
-            r.sample_ts = newest_capture(r.t, 0.015f, drop_tc, drop_tc + 1.0f / 60.0f);
+            r.sample_ts = newest_capture(r.t, 0.030f, drop_tc, drop_tc + 1.0f / 60.0f);   // delivered 30 ms late: the dropped capture ages the held one to >= 73 ms
             max_age = std::max(max_age, r.t - r.sample_ts);
             o = r.step(0);
             assert(o.active_mode == FlightMode::M1_HOVER && !o.alt_fail_hold && o.reason != ModeReason::ALT_FAIL_HOLD_1S);
         }
         std::printf("    (one dropped capture: max sample age seen by the control loop %.0f ms, M1 held)\n", max_age * 1000.0f);
-        assert(max_age > 0.064f && max_age < 0.12f);          // the scenario really exercises the 60..120 ms band
+        assert(max_age >= 0.073f && max_age < 0.12f);         // as bad as the 12.12 event (73 ms) and inside the 60..120 ms band
     }
     std::printf("[PASS] 63. M1 holds through one dropped altimeter capture (sample age in the 60..120 ms band)\n");
 
@@ -2407,6 +2407,60 @@ int main() {
     }
     std::printf("[PASS] 64. M1 with a frozen altimeter: hold within ~190 ms of sample age, M3 fallback after 1 s; a recovered 150 ms stall still ends M1\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (64/64) ===\n");
+    // 65. M5 requested with the AUTO flag but NO lease (the bridge never issues one at 0.50 m): inside EVERY step the ESP enters M5 and drops back to M2
+    //     (AUTO_LEASE_EXPIRED, prev_mode = M5), so the telemetry shows M2 / prev M5 / reason 12 on every tick. From an M1 hold at 0.40 m this must stay a
+    //     harmless altitude hold: no ALT_FAIL, height moves toward the 0.50 m target without overshooting the 0.7 m tether, roll / pitch / yaw stay 1500,
+    //     and AltitudeHold is not re-seeded by the repeated transitions.
+    {
+        Rig r; Plant pl(1587.0f, 3, 0.06f);
+        arm_on_floor(r); press_takeoff(r);
+        ModeStepOutput o{}; bool completed = false; float t_done = 0.0f;
+        for (int i = 0; i < 1500 && !(completed && r.t > t_done + 5.0f); ++i) {          // take-off, then 5 s of M1 at 0.40 m
+            pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            if (i == 12) r.pin.flags &= static_cast<uint8_t>(~kRcFlagTakeoff);
+            if (o.reason == ModeReason::TAKEOFF_COMPLETE && !completed) { completed = true; t_done = r.t; }
+        }
+        assert(completed && o.active_mode == FlightMode::M1_HOVER && !o.alt_fail_hold);
+        const float z_start = pl.z;
+        r.pin.req_mode = FlightMode::M5_AUTO; r.pin.flags |= kRcFlagEnableAuto;           // the pilot presses 5 (sender --enable-auto), no lease
+        r.fresh_lease = false; r.lease.valid = false;
+        int expired_ticks = 0; float peak = 0.0f, max_step_us = 0.0f; uint16_t prev_thr = o.crsf_ch[2];
+        for (int i = 0; i < 250; ++i) {                                                    // 5 s
+            pl.feed(r); o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            assert(!o.alt_fail_hold && o.reason != ModeReason::ALT_FAIL_HOLD_1S && o.reason != ModeReason::ALT_FAIL_FALLBACK_M3);
+            assert(o.armed && !o.kill_latched && o.active_mode == FlightMode::M2_CALM);
+            assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500);
+            if (o.prev_mode == FlightMode::M5_AUTO && o.reason == ModeReason::AUTO_LEASE_EXPIRED) ++expired_ticks;
+            max_step_us = std::max(max_step_us, std::fabs(static_cast<float>(o.crsf_ch[2]) - static_cast<float>(prev_thr)));
+            prev_thr = o.crsf_ch[2];
+            peak = std::max(peak, pl.z);
+        }
+        std::printf("    (M5 without a lease: M2/prev M5/AUTO_LEASE_EXPIRED on %d of 250 ticks; height %.2f -> %.2f m, peak %.2f m, largest throttle step %.0f us/tick)\n",
+                    expired_ticks, z_start, pl.z, peak, max_step_us);
+        assert(expired_ticks >= 245);                                                        // the signature the docs describe, every tick
+        assert(pl.z > z_start + 0.04f && peak < 0.62f);                                      // toward 0.50 m, no overshoot toward the 0.7 m tether
+        assert(max_step_us <= 4.0f);                                                         // AltitudeHold's slew (150 us/s = 3 us/tick), no re-seed jumps
+        assert(r.mgr.altitude_hold().fault() == AltFault::NONE);
+    }
+    std::printf("[PASS] 65. M5 requested without a lease = M2 with AUTO_LEASE_EXPIRED every tick: no ALT_FAIL, climbs toward 0.50 m (< 0.62 m), R/P/Y 1500, no throttle jumps\n");
+
+    // 66. The wording of the change: THREE DISTINCT samples, each 130 ms old, fault on the third tick; ONE 130 ms-old sample followed by a fresh one does not
+    {
+        AltStep three; fresh_stream(three);
+        assert(three.step(three.now + 0.020f - 0.130f).ok && three.ah.stale_ticks() == 1);   // each tick brings a NEW sample (its own capture time), 130 ms old
+        assert(three.step(three.now + 0.020f - 0.130f).ok && three.ah.stale_ticks() == 2);
+        const AltitudeCommand f = three.step(three.now + 0.020f - 0.130f);
+        assert(!f.ok && f.fault == AltFault::STALE_TELEMETRY);
+        AltStep one; fresh_stream(one);
+        const float pwm_before = one.ah.last_pwm();
+        const AltitudeCommand held = one.step(one.now + 0.020f - 0.130f);                   // one distinct sample, 130 ms old: held
+        assert(held.ok && std::fabs(held.throttle_pwm - pwm_before) < 1e-3f && one.ah.stale_ticks() == 1);
+        assert(one.step(one.now + 0.020f - 0.015f).ok && one.ah.stale_ticks() == 0);         // the next sample is fresh (15 ms old): counter back to 0
+        assert(one.step(one.now + 0.020f - 0.130f).ok && one.step(one.now + 0.020f - 0.130f).ok);   // two more late ones are tolerated again
+        assert(one.ah.fault() == AltFault::NONE);
+    }
+    std::printf("[PASS] 66. Three distinct 130 ms-old samples fault on the third; one 130 ms-old sample then a fresh one never does\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (66/66) ===\n");
     return 0;
 }

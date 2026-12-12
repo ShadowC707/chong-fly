@@ -25,6 +25,14 @@ DEFAULT_ESP = ('192.168.4.1', 4210)     # firmware: udp_rc_port 4210; 0xCF53 is 
 DEFAULT_LISTEN = ('0.0.0.0', 4211)      # firmware also copies telemetry to <sender ip>:4211 (udp_logger_port)
 
 
+def _safe_print(*args, **kwargs):
+    """print() that never raises: after SIGHUP the terminal is gone (EIO / BrokenPipe) and a failing print must not skip the journal close."""
+    try:
+        print(*args, **kwargs)
+    except (OSError, ValueError):   # ValueError: write to a closed file
+        pass
+
+
 def _addr(text):
     host, _, port = text.rpartition(':')
     return host, int(port)
@@ -46,7 +54,7 @@ class UdpRunner:
         self.stall_warn_s, self.first_frame_warn_s = stall_warn_s, first_frame_warn_s
 
     def _say(self, text):
-        print('[esp32_flight runner] '+text, file=self.log, flush=True)
+        _safe_print('[esp32_flight runner] '+text, file=self.log, flush=True)
 
     def install_signal_handlers(self):
         """SIGTERM / SIGHUP (terminal closed) end the loop like Ctrl+C, so the journal is flushed and the reason is printed.
@@ -178,8 +186,8 @@ def main(argv=None):
         reason = f'EXCEPTION {type(exc).__name__}: {exc}'   # the traceback follows when it is re-raised after the summary
     finally:
         restore_signals()
-    print(f'[esp32_flight runner] STOPPED: {reason}; telemetry frames {runner.frames}, last seq {runner.last_seq}, '
-          f'ran {time.monotonic()-started:.1f} s', file=sys.stderr, flush=True)
+    ran_s = time.monotonic()-started
+    stop_line = f'STOPPED: {reason}; telemetry frames {runner.frames}, last seq {runner.last_seq}, ran {ran_s:.1f} s'
     summary = core.stats.summary()
     summary['stop_reason'] = reason
     if runner.sent_latency_s:
@@ -189,14 +197,22 @@ def main(argv=None):
                                             p99_ms=float(np.percentile(a, 99)), max_ms=float(a.max()))
     summary['foreign_datagrams_ignored'] = runner.foreign
     if journal is not None:
+        # The reason goes to DISK before anything is printed or closed: with the terminal gone (SIGHUP) the prints below fail.
+        try:
+            (journal.directory/'stop_reason.txt').write_text(
+                f'{stop_line}\nutc {datetime.now(timezone.utc).isoformat(timespec="seconds")}; mode {mode}; '
+                f'relaxed_budgets {bool(args.relaxed_budgets)}\n', encoding='utf-8')
+        except OSError:
+            pass
         try:
             path = journal.close(core)
             summary['journal'] = str(path)
         except ValueError as exc:   # nothing was received
             summary['journal'] = 'not written: '+str(exc)
-        except Exception as exc:    # a failing close must not hide the stop reason above
+        except Exception as exc:    # a failing close must not hide the stop reason
             summary['journal'] = f'close failed: {type(exc).__name__}: {exc}'
-    print(json.dumps(summary, indent=2))
+    _safe_print('[esp32_flight runner] '+stop_line, file=sys.stderr, flush=True)
+    _safe_print(json.dumps(summary, indent=2))
     if crash is not None: raise crash
 
 
