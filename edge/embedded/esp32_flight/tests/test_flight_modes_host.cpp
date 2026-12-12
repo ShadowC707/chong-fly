@@ -2133,6 +2133,28 @@ int main() {
         }
         assert(ramp_ticks > 10 && ctl_ticks > 20 && ctl_ticks_with_trim > 10);
     }
+    // 55b. cal_flow_trim = false: roll / pitch / yaw stay 1500 through the whole calibration, with the same flow input
+    {
+        chong_fly::config::FlightHardwareConfig hw = chong_fly::config::kDefaultFlightConfig;
+        hw.cal_flow_trim = false;
+        Rig r;
+        r.mgr = FlightModeManager(hw);
+        Plant pl = make_ge_plant(1640.0f, 0.30f, 0.40f, 8u, 0.06f, 0.06f);
+        arm_on_floor(r);
+        press_cal(r);
+        r.flow.valid = true;
+        ModeStepOutput o{};
+        int ctl_ticks = 0;
+        for (int i = 0; i < 2500; ++i) {
+            pl.feed(r);
+            r.flow.flow_x_rads = (o.autocal && pl.z >= 0.25f) ? 0.8f : 0.0f;
+            o = r.step(0); pl.advance(static_cast<float>(o.crsf_ch[2]), r.t, r.dt_s);
+            if (i == 0) r.pin.flags &= static_cast<uint8_t>(~kRcFlagAutoCal);
+            if (o.autocal) { assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500); if (pl.z >= 0.25f) ++ctl_ticks; }
+            if (o.reason == ModeReason::CAL_COMPLETE) break;
+        }
+        assert(ctl_ticks > 20 && o.reason == ModeReason::CAL_COMPLETE);
+    }
     std::printf("[PASS] 55. Closed-loop phase applies the M1 optical-flow drift trim (pitch trimmed against a forward flow); the ramp stays at 1500\n");
 
     // 56. A calibration after an earlier ALT_FAIL flight (armed throughout, fault latched in AltitudeHold): the old state does not leak into the

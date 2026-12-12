@@ -99,6 +99,8 @@ struct FlightHardwareConfig {
     // also fits). That model reproduces the 12.12 failure of the AltitudeHold hand-off (sink to ~0.09 m -> OUT_OF_RANGE). The regulator below
     // was swept on it over those families, motor lag 60/120 ms, altimeter delay 40/120 ms and hover drift 0 / +0.12 %/s. It is a MODEL:
     // nothing here has flown.
+    bool  cal_flow_trim = true;              // apply M1's optical-flow drift damping (+-3 deg) in the closed-loop phase; false = roll/pitch/yaw 1500 like the ramp.
+                                             // The PMW3901 axis signs are NOT confirmed on the stand, and the 12.12 M1 flights drifted sideways: if in doubt, false.
     float cal_target_m = 0.40f;              // the height the calibration hovers at (outside the strongest ground effect, under the 0.7 m tether)
     float cal_ref_rate_mps = 0.10f;          // the height reference climbs from the hand-off height to the target at this rate
     float cal_loop_p_radps = 0.75f;          // the three regulator poles (rad/s); >= ~1.2 oscillates on the model's slow cases

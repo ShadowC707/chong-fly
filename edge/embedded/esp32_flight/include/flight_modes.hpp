@@ -404,7 +404,7 @@ public:
             // craft; the throttle comes from the ramp. m3_slewed_thr_ follows it, so an abort / STAGE1 continues from here.
             out_roll = out_pitch = out_yaw = 1500;
             computed_height_m_ = alt_h_ok ? alt_h_m : 0.0f;
-            if (takeoff_cal_ && cal_control_) {
+            if (takeoff_cal_ && cal_control_ && hw_.cal_flow_trim) {
                 // The calibration hovers for several seconds on the closed-loop throttle: the same optical-flow drift damping as M1
                 // (sticks are centred, or the calibration would have been aborted), else it wanders on the tether for ~10 s.
                 float trim_pitch = 0.0f, trim_roll = 0.0f;
