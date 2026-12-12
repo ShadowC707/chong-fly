@@ -4,6 +4,7 @@
     python -m edge.flight_link.runner --auto               # AUTO: send 0xCF53 leases while the PILOT holds M5
     python -m edge.flight_link.runner --heartbeat          # SHADOW + valid=0 packets (link test, never a lease)
     python -m edge.flight_link.runner --relaxed-budgets    # attitude 60 / flow 50 ms freshness, adapter AND bridge, in memory only
+    python -m edge.flight_link.runner --auto --relaxed-budgets --gym-profile   # + admission window at 0.50 m, throttle clauses off (see gym_profile.py)
 
 The runner never sends 0xCF54 and never asks for M5: the pilot's laptop does that (the enable-auto flag plus requested mode 5).
 Where the telemetry comes from is a network question, see docs/PI_ESP32_FLIGHT_LINK_UK.md section 6.
@@ -138,6 +139,10 @@ def build_parser():
     p.add_argument('--relaxed-budgets', action='store_true',
                    help='attitude 60 ms / flow 50 ms freshness in the adapter AND the bridge SensorTracker, in memory only (no file changes); '
                         'cannot be combined with an --adapter-config that sets "budgets"')
+    p.add_argument('--gym-profile', action='store_true',
+                   help='gym test at 0.50 m, in memory only (no file changes): bridge admission height window centred on 0.50 m (+-0.10 m), '
+                        '|T_target-T_manual| check off, manual throttle clipped to the controller range; ToF clearance and every other clause '
+                        'unchanged. Only meaningful with --auto. Composes with --relaxed-budgets. See edge/flight_link/gym_profile.py')
     return p
 
 
@@ -168,15 +173,26 @@ def main(argv=None):
         from .relaxed_budgets import RelaxedSystemFactory, describe, relax_adapter_config
         relaxed_config = relax_adapter_config(adapter_config)
         system_factory = RelaxedSystemFactory(args.profile)
+    gym_lines = []
+    if args.gym_profile:
+        from .gym_profile import GymProfileSystemFactory
+        system_factory = GymProfileSystemFactory(base=system_factory, profile=args.profile)
     journal = None if args.no_journal else SessionJournal(args.journal_dir or Path('output/flight_link')/stamp)
     core = FlightLinkCore(config, adapter_config=relaxed_config if args.relaxed_budgets else adapter_config, journal=journal,
                           system_factory=system_factory)
-    if args.relaxed_budgets: relaxed_lines = describe(adapter_config, relaxed_config, system_factory)
+    if args.relaxed_budgets:
+        relaxed_lines = describe(adapter_config, relaxed_config, system_factory.base if args.gym_profile else system_factory, gym=args.gym_profile)
+    if args.gym_profile:
+        from .gym_profile import describe as gym_describe
+        gym_lines = gym_describe(system_factory)
+        if journal is not None: journal.event('gym_profile', lines=gym_lines)
     runner = UdpRunner(core, listen=args.listen, esp=args.esp, accept_from=args.accept_from)
     banner = ('AUTO: setpoints WILL be sent while the pilot holds M5' if args.auto
               else 'SHADOW: computing and journaling only; no lease is ever sent')
     print(f'[esp32_flight runner] {banner}. listen={args.listen} esp={args.esp} profile={args.profile}', file=sys.stderr)
-    for line in relaxed_lines: print('[esp32_flight runner] '+line, file=sys.stderr)
+    for line in relaxed_lines+gym_lines: print('[esp32_flight runner] '+line, file=sys.stderr)
+    if args.gym_profile and not args.auto:
+        print('[esp32_flight runner] NOTE: --gym-profile without --auto: SHADOW only, no lease is ever sent.', file=sys.stderr)
     restore_signals = runner.install_signal_handlers()
     started, crash, reason = time.monotonic(), None, None
     try:
@@ -196,12 +212,13 @@ def main(argv=None):
         summary['arrival_to_sendto'] = dict(n=len(a), p50_ms=float(np.percentile(a, 50)), p95_ms=float(np.percentile(a, 95)),
                                             p99_ms=float(np.percentile(a, 99)), max_ms=float(a.max()))
     summary['foreign_datagrams_ignored'] = runner.foreign
+    summary['gym_profile'] = bool(args.gym_profile)
     if journal is not None:
         # The reason goes to DISK before anything is printed or closed: with the terminal gone (SIGHUP) the prints below fail.
         try:
             (journal.directory/'stop_reason.txt').write_text(
                 f'{stop_line}\nutc {datetime.now(timezone.utc).isoformat(timespec="seconds")}; mode {mode}; '
-                f'relaxed_budgets {bool(args.relaxed_budgets)}\n', encoding='utf-8')
+                f'relaxed_budgets {bool(args.relaxed_budgets)}; gym_profile {bool(args.gym_profile)}\n', encoding='utf-8')
         except OSError:
             pass
         try:

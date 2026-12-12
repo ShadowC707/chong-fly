@@ -52,13 +52,22 @@ class RelaxedSystemFactory:
         return system
 
 
-def describe(adapter_before, adapter_after, factory):
-    """The exact lines the runner prints at start."""
+def describe(adapter_before, adapter_after, factory, *, gym=False):
+    """The exact lines the runner prints at start. `gym`: the gym profile (gym_profile.py) is on too, which changes the admission lines."""
+    if gym:
+        admission = [
+            '  NOT changed here: edge/sensors.py, edge/flight_bridge.py, edge/mvp_profile.py, the pinned config, the altitude/ToF budgets.',
+            '  The bridge admission is changed separately, in memory, by --gym-profile (next block).',
+        ]
+    else:
+        admission = [
+            '  NOT changed: edge/sensors.py, edge/flight_bridge.py, edge/mvp_profile.py, the pinned config, the altitude/ToF budgets,',
+            '               and the bridge admission (|h-1.0| <= 0.10 m, ToF clearance >= 0.95 m, throttle/attitude/yaw agreement).',
+            '  WARNING: relaxed budgets alone do not make the bridge issue a lease; at the 0.50 m of M5 the admission still refuses (docs section 11.1).',
+        ]
     return [
         'RELAXED BUDGETS (in memory only; no file is changed):',
         f'  adapter AdapterConfig.budgets: {_fmt(adapter_before.budgets)}  ->  {_fmt(adapter_after.budgets)}',
         '  ' + (factory.lines[0] if factory.lines else 'bridge SensorTracker: (not built yet)'),
-        '  NOT changed: edge/sensors.py, edge/flight_bridge.py, edge/mvp_profile.py, the pinned config, the altitude/ToF budgets,',
-        '               and the bridge admission (|h-1.0| <= 0.10 m, ToF clearance >= 0.95 m, throttle/attitude/yaw agreement).',
-        '  WARNING: relaxed budgets alone do not make the bridge issue a lease; at the 0.50 m of M5 the admission still refuses (docs section 11.1).',
+        *admission,
     ]
