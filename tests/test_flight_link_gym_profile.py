@@ -26,16 +26,19 @@ def _digest():
     return {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in GATE_FILES}
 
 
-def _stream(n, height_m, clear_m, *, thr=1620, k0=0, seq0=1000, heights=None, esp_boot_s=3.2):
+def _stream(n, height_m, clear_m, *, thr=1620, k0=0, seq0=1000, heights=None, esp_boot_s=3.2, single_zone=False):
     """n telemetry frames at 50 Hz: the drone hovers at `height_m` (or `heights[i]`), a wall `clear_m` away fills the whole ToF matrix, sticks centred,
-    the ESP reports its own AltitudeHold throttle `thr` and the M5-requested-but-no-lease signature."""
+    the ESP reports its own AltitudeHold throttle `thr` and the M5-requested-but-no-lease signature.
+    `single_zone`: only ONE zone sees something at `clear_m`, the rest is free at 2 m. A wall that fills all 64 zones at 0.6 m also moves the
+    network's R/P/Y, so a refusal could come from the R/P agreement instead of the clearance clause; one zone keeps the network quiet."""
     synth, schedule = TelemetrySynth(esp_boot_s=esp_boot_s), SampleSchedule('multi')
     out = []
     for i in range(n):
         k = k0+i
         t = k*0.02
         h = height_m if heights is None else heights[i]
-        tof = np.full(64, min(1.0, clear_m/3.5), np.float32)
+        tof = np.full(64, min(1.0, (2.0 if single_zone else clear_m)/3.5), np.float32)
+        if single_zone: tof[27] = clear_m/3.5
         frame = schedule.frame(k, np.zeros(2, np.float32), tof, AltitudeSample(h-0.018, 0., 0., t, True))
         out.append((t, synth.build(seq=seq0+k, now_s=t, frame=frame, omega_pqr=(0, 0, 0), yaw_rad=0., active_mode=P.FlightMode.M2_CALM,
                                    prev_mode=P.FlightMode.M5_AUTO, mode_reason=P.ModeReason.AUTO_LEASE_EXPIRED,
@@ -77,11 +80,26 @@ def test_h_0_5_with_clear_space_gets_a_lease_even_with_the_real_esp_throttle():
         assert abs(roll-1500) <= 35 and abs(pitch-1500) <= 35 and abs(yaw-1500) <= 20
 
 
+def _assert_only_clearance_is_left_to_refuse(core):
+    """The last ticks' preview R/P/Y agree with the (centred) manual sticks within the bridge's own limits, there is no fault, and height / flow / vz /
+    tilt are clean by construction (the same scene with the obstacle away gets a lease): so the refusal can only be the clearance clause."""
+    ticked = [r for r in core.records if r.result is not None and r.result.get('preview_pwm') is not None]
+    assert len(ticked) > 100 and core.stats.counters.get('bridge_faults', 0) == 0
+    for r in ticked[-50:]:
+        _, roll, pitch, yaw = r.result['preview_pwm']
+        assert abs(roll-1500) <= 35 and abs(pitch-1500) <= 35 and abs(yaw-1500) <= 20
+
+
 def test_h_0_5_with_an_obstacle_at_0_6_m_gets_no_lease_and_no_fault():
-    core = _gym_core()
-    outgoing = _drive(core, _stream(200, 0.50, 0.6))
-    assert not _leases(outgoing)
-    assert core.stats.counters.get('ticks', 0) > 100 and core.stats.counters.get('bridge_faults', 0) == 0   # a real denial, not a skipped/faulted tick
+    """NOT an isolated clearance test: at 0.6 m the network reacts strongly (no single zone keeps its R/P/Y inside the agreement limits), so the R/P/Y agreement clauses
+    refuse as well (the net turns away: yaw ~+140 us). The clearance clause is isolated by test_clearance_clause_is_untouched_at_0_95_m (obstacle at 0.92 m, network quiet)."""
+    for single_zone in (False, True):
+        core = _gym_core()
+        assert not _leases(_drive(core, _stream(200, 0.50, 0.6, single_zone=single_zone)))
+        assert core.stats.counters.get('ticks', 0) > 100 and core.stats.counters.get('bridge_faults', 0) == 0
+    outside = [r for r in core.records if r.result and r.result.get('preview_pwm') is not None and
+               (max(abs(r.result['preview_pwm'][1]-1500), abs(r.result['preview_pwm'][2]-1500)) > 35 or abs(r.result['preview_pwm'][3]-1500) > 20)]
+    assert outside      # the network does react (R/P beyond 35 us or yaw beyond 20 us from the centred sticks): why this case is not isolating
 
 
 def test_h_0_8_gets_no_lease():
@@ -125,7 +143,8 @@ def test_height_window_edges_are_0_40_to_0_60():
 def test_clearance_clause_is_untouched_at_0_95_m():
     for clear, expected in ((0.96, True), (0.92, False)):
         core = _gym_core()
-        assert bool(_leases(_drive(core, _stream(150, 0.50, clear)))) is expected, clear
+        assert bool(_leases(_drive(core, _stream(150, 0.50, clear, single_zone=True)))) is expected, clear
+        if not expected: _assert_only_clearance_is_left_to_refuse(core)
 
 
 def test_once_in_auto_the_admission_is_not_checked_again_but_an_abrupt_range_jump_still_revokes():
