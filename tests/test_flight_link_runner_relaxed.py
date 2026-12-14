@@ -243,3 +243,32 @@ def test_a_dead_tty_during_the_loop_does_not_crash_the_runner():
     core = FlightLinkCore(CoreConfig())
     runner = UdpRunner(core, listen=('127.0.0.1', 0), esp=('127.0.0.1', 9), log=log, stall_warn_s=0.1, first_frame_warn_s=0.1)
     assert runner.run(0.5) == 'duration reached'                      # the warnings fail to print; the loop carries on
+
+
+class _OverdueCore:
+    """A core whose deferred tick is ALWAYS overdue (next_due_s in the past): the runner then sets a zero socket timeout."""
+    class adapter: seq = None
+
+    def __init__(self):
+        self.polls, self.got = 0, []
+
+    def next_due_s(self): return 0.0
+    def poll(self, now_s): self.polls += 1; return []
+    def on_datagram(self, data, arrival_s): self.got.append(data); return []
+    def close(self): return []
+
+
+def test_an_overdue_deferred_tick_does_not_crash_the_runner():
+    """Flight 13.12 01:06: the runner died with BlockingIOError after 120 s. settimeout(0.0) makes the socket NON-BLOCKING, so an empty
+    socket raises BlockingIOError, not socket.timeout; the loop must treat it as 'nothing arrived' and poll the core."""
+    core = _OverdueCore()
+    runner = UdpRunner(core, listen=('127.0.0.1', 0), esp=('127.0.0.1', 9), log=lambda line: None)
+    port = runner.sock.getsockname()[1]
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sender = threading.Timer(0.1, lambda: tx.sendto(b'late', ('127.0.0.1', port)))
+    sender.start()
+    try:
+        assert runner.run(0.3) == 'duration reached'
+    finally:
+        sender.join(); tx.close()
+    assert core.polls > 0 and core.got == [b'late']                                  # it kept polling and still received what arrived

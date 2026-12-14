@@ -103,7 +103,7 @@ class UdpRunner:
                 try:
                     data, addr = self.sock.recvfrom(2048)
                     arrival = self.clock()
-                except socket.timeout:
+                except (socket.timeout, BlockingIOError):   # an overdue deferred tick gives settimeout(0.0) = non-blocking socket
                     data, addr, arrival = None, None, self.clock()
                 if data is not None and self.accept_from is not None and addr[0] not in self.accept_from:
                     self.foreign += 1; data = None
