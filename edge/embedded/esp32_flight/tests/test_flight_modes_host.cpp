@@ -1,13 +1,57 @@
+#ifdef NDEBUG
+#error "test_flight_modes_host.cpp relies on assert() (some asserts wrap side effects); build without -DNDEBUG"
+#endif
+
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "../include/altitude_hold.hpp"
 #include "../include/flight_modes.hpp"
+#include "../include/hover_estimator.hpp"
 
 using namespace chong_fly::control;
 using namespace chong_fly::protocol;
 using namespace chong_fly::filters;
+
+// Small harness for the two-stage RC failsafe tests: one 20 ms control tick per step(silence_ms).
+struct Rig {
+    FlightModeManager mgr;
+    PilotInput pin{};
+    AutoLeaseInput lease{};
+    AttitudeFeedback att{0.0f, 0.0f, true};
+    OpticalFlowOutput flow{};
+    float slant_m = 0.482f;    // + 0.018 m emitter offset = 0.500 m height
+    float t = 10.0f;
+    uint32_t seq = 1000;
+    bool fresh_lease = false;  // M5: re-issue a valid AUTO lease every tick
+    float vz_mps = 0.0f;       // vertical speed handed to step() (the Kalman vz in main.cpp)
+    float dt_s = 0.02f;        // control period handed to step() and added to t
+    bool sample_valid = true;  // the altitude sample's validity
+    float roll_rad = 0.0f;     // tilt seen by the altitude sample
+
+    Rig() { pin.rc_silence_ms = 0; }
+
+    ModeStepOutput step(uint32_t silence_ms) {
+        pin.rc_silence_ms = silence_ms;
+        const uint32_t now_us = static_cast<uint32_t>(std::llround(static_cast<double>(t) * 1e6));
+        if (fresh_lease) {
+            lease.valid = true;
+            lease.ttl_ms = 30;
+            lease.received_us = now_us;
+            lease.sensor_seq_echo = seq;
+            lease.trpy_pwm[1] = 1560;
+            lease.trpy_pwm[2] = 1440;
+            lease.trpy_pwm[3] = 1530;
+        }
+        const AltitudeSample smp{slant_m, roll_rad, 0.0f, t, sample_valid};
+        const ModeStepOutput o = mgr.step(pin, lease, att, smp, flow, vz_mps, t, dt_s, seq, now_us);
+        ++seq;
+        t += dt_s;
+        return o;
+    }
+};
 
 int main() {
     FlightModeManager mgr;
@@ -17,7 +61,7 @@ int main() {
 
     // 1. Boot in M0_SENSORS, M1 refused because hover_pwm is not calibrated
     PilotInput p{};
-    p.link_ok = true;
+    p.rc_silence_ms = 0;  // RC healthy (the default means "no link" -> DISARM)
     p.req_mode = FlightMode::M1_HOVER;
     AltitudeSample s{0.482f, 0.0f, 0.0f, 1.00f, true}; // 0.482 + 0.018 = 0.500 m
     auto out = mgr.step(p, no_auto, level_att, s, zero_flow, 0.0f, 1.00f, 0.02f, 1);
@@ -70,7 +114,7 @@ int main() {
         assert(out.crsf_ch[2] == held_thr);
         t += 0.02f;
     }
-    // Cross 1.0 s -> switches to M3_NORMAL, alt_fail_manual_latch=true, bumpless start at held_thr then 300 us/s (6 us/tick)!
+    // Cross 1.0 s -> switches to M3_NORMAL, alt_fail_manual_latch=true, bumpless start at held_thr then 1200 us/s (24 us/tick)!
     for (int i = 0; i < 8; ++i) {
         AltitudeSample bad_s{0.0f, 0.0f, 0.0f, t, false};
         out = mgr.step(p, no_auto, level_att, bad_s, zero_flow, 0.0f, t, 0.02f, 80 + i);
@@ -78,8 +122,8 @@ int main() {
     }
     assert(out.active_mode == FlightMode::M3_NORMAL);
     assert(out.alt_fail_manual_latch);
-    assert(out.crsf_ch[2] < held_thr && out.crsf_ch[2] >= held_thr - 30);
-    std::printf("[PASS] 4. Altimeter fault 1.0s hold (%u us) -> bumpless M3 slew (%u us) verified\n",
+    assert(out.crsf_ch[2] < held_thr && out.crsf_ch[2] >= held_thr - 96);
+    std::printf("[PASS] 4. Altimeter fault 1.0s hold (%u us) -> bumpless M3 slew (%u us @ 1200 us/s) verified\n",
                 held_thr, out.crsf_ch[2]);
 
     // 5. M4 requires combo; downward transition M4 -> M3 works even with deflected sticks
@@ -109,6 +153,1053 @@ int main() {
     assert(out.reason == ModeReason::TILT_OVER_60_DISARM);
     std::printf("[PASS] 6. >60 deg tilt immediate DISARM verified\n");
 
-    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (6/6) ===\n");
+    // 7. Cross-core timestamp race reproduction:
+    //    Core 0 stamps `last_rx_ms = now_ms + 1` right after Core 1 read `now_ms`.
+    //    Must clamp age to 0 ms (NOT 0xFFFFFFFF) and keep drone ARMED!
+    FlightModeManager wd_mgr;
+    PilotInput wp{};
+    wp.req_mode = FlightMode::M3_NORMAL;
+    wp.raw_ch[0] = 1500;
+    wp.raw_ch[1] = 1500;
+    wp.raw_ch[2] = 1000;
+    wp.raw_ch[3] = 1500;
+    wp.raw_ch[4] = 1900;  // ARM request
+    wp.flags = kRcFlagSetHoverPwm | kRcFlagEnableAuto;
+    wp.hover_cal_pwm = 1300;
+    const uint32_t timeout_ms = chong_fly::config::kDefaultFlightConfig.rc_hold_gap_ms; // STAGE1 threshold, 200 ms
+
+    uint32_t now_ms = 10000u;
+    uint32_t last_rx_ms = 10000u;
+    wp.rc_silence_ms = safe_age_u32(now_ms, last_rx_ms);
+    out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.00f, true},
+                      zero_flow, 0.0f, 5.00f, 0.02f, 200, 5000000u);
+    assert(out.active_mode == FlightMode::M3_NORMAL);
+    assert(out.armed);
+
+    // Exact cross-core bug scenario: last_rx_ms = now_ms + 1
+    wp.flags = kRcFlagEnableAuto;
+    now_ms = 10020u;
+    last_rx_ms = now_ms + 1u;  // Core 0 updated 1 ms after Core 1 read now_ms
+    assert(safe_age_u32(now_ms, last_rx_ms) == 0u);
+    assert(is_rc_link_alive(true, now_ms, last_rx_ms, timeout_ms));
+    wp.rc_silence_ms = safe_age_u32(now_ms, last_rx_ms);
+    assert(wp.rc_silence_ms == 0u);
+    out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.02f, true},
+                      zero_flow, 0.0f, 5.02f, 0.02f, 201, 5020000u);
+    assert(out.armed);
+    assert(out.reason != ModeReason::LINK_LOSS_DISARM);
+
+    // Also verify sensor age helper & M5 AUTO lease & AltitudeHold with slightly future Core 0 timestamps
+    assert(safe_age_ms_u16(true, 5020000u, 5020350u) == 0u);
+    assert(safe_age_ms_u16(false, 5020000u, 5020000u) == 65535u);
+
+    wp.req_mode = FlightMode::M5_AUTO;
+    AutoLeaseInput lease{};
+    lease.valid = true;
+    lease.ttl_ms = 30;
+    lease.sensor_seq_echo = 202;
+    lease.received_us = 5040150u;  // 150 us ahead of Core 1 `now_us = 5040000u`!
+    lease.trpy_pwm[1] = 1540;
+    // Slight 2 ms cross-core skew on AltitudeSample timestamp (`5.042f` vs `now_s = 5.040f`)
+    out = wd_mgr.step(wp, lease, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.042f, true},
+                      zero_flow, 0.0f, 5.040f, 0.02f, 202, 5040000u);
+    assert(out.armed);
+    assert(out.active_mode == FlightMode::M5_AUTO);
+    assert(out.crsf_ch[0] == 1540);
+    std::printf("[PASS] 7. Cross-core race (last_rx = now + 1 -> age=0, no disarm, M5/alt safe) verified\n");
+
+    // 8. 49.7-day `millis()` 32-bit wraparound (0xFFFFFFFF -> 0x00000000)
+    wp.req_mode = FlightMode::M3_NORMAL;
+    out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.06f, true},
+                      zero_flow, 0.0f, 5.06f, 0.02f, 203, 5060000u);
+    assert(out.active_mode == FlightMode::M3_NORMAL && out.armed);
+
+    // 8a. Normal wraparound: last_rx = 0xFFFFFFF0, now = 0x00000020 -> elapsed = 48 ms <= 200 ms -> ARMED!
+    const uint32_t rx_pre_wrap = 0xFFFFFFF0u;
+    const uint32_t now_post_wrap_ok = 0x00000020u;
+    assert(safe_age_u32(now_post_wrap_ok, rx_pre_wrap) == 48u);
+    wp.rc_silence_ms = safe_age_u32(now_post_wrap_ok, rx_pre_wrap);
+    assert(wp.rc_silence_ms == 48u);
+    out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.08f, true},
+                      zero_flow, 0.0f, 5.08f, 0.02f, 204, 0x00000020u);
+    assert(out.armed);
+
+    // 8b. Simultaneous wraparound + cross-core race: now = 0xFFFFFFFF, last_rx = 0x00000000 (now + 1) -> age = 0!
+    assert(safe_age_u32(0xFFFFFFFFu, 0x00000000u) == 0u);
+    assert(is_rc_link_alive(true, 0xFFFFFFFFu, 0x00000000u, timeout_ms));
+
+    // 8c. Genuine gap across wraparound: last_rx = 0xFFFFFFF0, now = 0x000000D0 -> 224 ms > 200 ms.
+    //     Two-stage failsafe: that is STAGE1 RC HOLD (armed, held), no longer an instant DISARM.
+    const uint32_t now_post_wrap_timeout = 0x000000D0u;
+    assert(safe_age_u32(now_post_wrap_timeout, rx_pre_wrap) == 224u);
+    assert(!is_rc_link_alive(true, now_post_wrap_timeout, rx_pre_wrap, timeout_ms));
+    wp.rc_silence_ms = safe_age_u32(now_post_wrap_timeout, rx_pre_wrap);
+    out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.10f, true},
+                      zero_flow, 0.0f, 5.10f, 0.02f, 205, 0x000000D0u);
+    assert(out.armed && out.rc_hold && out.rc_stage == RcLinkStage::HOLD);
+    assert(out.reason != ModeReason::LINK_LOSS_DISARM && out.crsf_ch[4] == 1900);
+
+    // 8d. Genuine STAGE2 across wraparound: last_rx = 0xFFFFFFF0, now = 0x00000330 -> 832 ms > 800 ms -> DISARM
+    const uint32_t now_post_wrap_dead = 0x00000330u;
+    assert(safe_age_u32(now_post_wrap_dead, rx_pre_wrap) == 832u);
+    wp.rc_silence_ms = safe_age_u32(now_post_wrap_dead, rx_pre_wrap);
+    out = wd_mgr.step(wp, no_auto, level_att, AltitudeSample{0.482f, 0.0f, 0.0f, 5.12f, true},
+                      zero_flow, 0.0f, 5.12f, 0.02f, 206, 0x00000330u);
+    assert(!out.armed && !out.rc_hold && !out.kill_latched);
+    assert(out.reason == ModeReason::LINK_LOSS_DISARM);
+    assert(out.crsf_ch[2] == 1000 && out.crsf_ch[4] == 1000);
+    std::printf("[PASS] 8. 49.7-day millis() wraparound (48 ms OK, boundary race=0, 224 ms -> STAGE1 hold, 832 ms -> DISARM) verified\n");
+
+    // 9. M3 throttle slew = 1200 us/s (24 us per 20 ms tick -> full 1000..2000 in 42 ticks = 0.84 s) & idle = 1090
+    static_assert(sizeof(FlightTelemUdpPacket) == 282, "Telemetry packet must be 282 bytes");
+    assert(std::abs(chong_fly::config::kDefaultFlightConfig.bf_motor_idle_pwm - 1090.0f) < 1e-4f);
+    assert(std::abs(chong_fly::config::kDefaultFlightConfig.m3_throttle_slew_us_per_s - 1200.0f) < 1e-4f);
+
+    FlightModeManager slew_mgr;
+    PilotInput sp{};
+    sp.rc_silence_ms = 0;
+    sp.req_mode = FlightMode::M3_NORMAL;
+    sp.raw_ch[2] = 1000;
+    sp.raw_ch[4] = 1900;  // ARM at min throttle
+    out = slew_mgr.step(sp, no_auto, level_att, s, zero_flow, 0.0f, 1.00f, 0.02f, 1);
+    assert(out.armed && out.crsf_ch[2] == 1000);
+
+    sp.raw_ch[2] = 2000;  // Full throttle step
+    out = slew_mgr.step(sp, no_auto, level_att, s, zero_flow, 0.0f, 1.02f, 0.02f, 2);
+    assert(out.crsf_ch[2] == 1024);  // Exact +24 us in 20 ms (1200 us/s)
+    for (int i = 0; i < 41; ++i) {
+        out = slew_mgr.step(sp, no_auto, level_att, s, zero_flow, 0.0f, 1.04f + i * 0.02f, 0.02f, 3 + i);
+    }
+    assert(out.crsf_ch[2] == 2000);  // Reaches 2000 us in 42 ticks (0.84 s)
+    std::printf("[PASS] 9. M3 slew 1200 us/s (1000->1024->2000 in 0.84s), idle=1090, telem=282B verified\n");
+
+    // 10. RcLinkMonitor: disarmed vs armed link-loss counters + all-time & 1s rolling max_rc_gap_ms
+    RcLinkMonitor mon;
+    RcLinkStats st = mon.update(false, 1000u, 0u, 0u, 200u, false);
+    assert(!st.link_ok && st.link_loss_total == 0 && st.max_rc_gap_ms == 0);
+
+    // First RC packet arrives while DISARMED (M0)
+    st = mon.update(true, 1020u, 1020u, 0u, 200u, false);
+    assert(st.link_ok && st.link_loss_total == 0 && st.link_loss_while_armed == 0);
+
+    // Watchdog trip (>200 ms) while DISARMED -> increments link_loss_total ONLY!
+    st = mon.update(true, 1250u, 1020u, 0u, 200u, false);
+    assert(!st.link_ok);
+    assert(st.link_loss_total == 1 && st.link_loss_while_armed == 0);
+    assert(st.rc_gap_ms == 230 && st.max_rc_gap_ms == 230 && st.max_rc_gap_1s_ms == 230);
+
+    // Sustained outage does NOT double-count the same link-loss event
+    st = mon.update(true, 1300u, 1020u, 0u, 200u, false);
+    assert(st.link_loss_total == 1 && st.max_rc_gap_ms == 280);
+
+    // Link recovers -> now drone is ARMED -> second watchdog trip (>200 ms) increments BOTH!
+    st = mon.update(true, 1320u, 1320u, 20u, 200u, true);
+    assert(st.link_ok && st.link_loss_total == 1 && st.link_loss_while_armed == 0);
+    st = mon.update(true, 1540u, 1320u, 0u, 200u, true);
+    assert(!st.link_ok && st.link_loss_total == 2 && st.link_loss_while_armed == 1);
+
+    // After 50 clean 20 ms ticks (1.00 s), max_rc_gap_1s_ms drops back to 20 ms while max_rc_gap_ms stays 280 ms!
+    uint32_t sim_ms = 2000u;
+    for (int i = 0; i < 50; ++i) {
+        st = mon.update(true, sim_ms, sim_ms - 5u, 20u, 200u, false);
+        sim_ms += 20u;
+    }
+    assert(st.link_ok);
+    assert(st.max_rc_gap_1s_ms == 20u);
+    assert(st.max_rc_gap_ms == 280u);
+    assert(st.link_loss_total == 2 && st.link_loss_while_armed == 1);
+    std::printf("[PASS] 10. RcLinkMonitor total/armed link-loss & 1s/all-time max_rc_gap_ms verified\n");
+
+    // 11. NVS hover_cal_pwm load [1120..1850], source tracking (NVS vs sender), and CLEAR_HOVER
+    FlightModeManager nvs_mgr;
+    assert(!nvs_mgr.load_nvs_hover_pwm(0));
+    assert(!nvs_mgr.load_nvs_hover_pwm(1119));
+    assert(!nvs_mgr.load_nvs_hover_pwm(1851));
+    assert(!nvs_mgr.altitude_hold().calibrated());
+
+    // Valid NVS load at upper end (1820 us in 1120..1850) -> source = NVS
+    assert(nvs_mgr.load_nvs_hover_pwm(1820));
+    assert(nvs_mgr.altitude_hold().calibrated());
+    assert(nvs_mgr.hover_from_nvs());
+
+    PilotInput np{};
+    np.rc_silence_ms = 0;
+    np.req_mode = FlightMode::M1_HOVER;
+    np.raw_ch[2] = 1000;
+    np.raw_ch[4] = 1900;  // ARM in M1 using NVS-loaded calibration
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.00f, 0.02f, 1);
+    assert(out.active_mode == FlightMode::M1_HOVER && out.armed);
+    assert(out.hover_from_nvs);
+    assert(out.nvs_hover_pwm == 1820);
+
+    // CALIBRATION LOCK: SET_HOVER / CLEAR_HOVER are IGNORED while armed in any mode except M3
+    // (M1/M2/M4/M5); accepted when disarmed in any mode, or armed in M3_NORMAL.
+    // The state used is from the PREVIOUS tick (the calibration block runs before the ARM state
+    // machine), so the very frame that disarms is still locked -> conservative.
+
+    // (a) Armed in M1_HOVER: CLEAR_HOVER ignored
+    np.flags = kRcFlagClearHoverPwm;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.02f, 0.02f, 2);
+    assert(nvs_mgr.altitude_hold().calibrated() && out.hover_from_nvs && out.nvs_hover_pwm == 1820);
+
+    // (b) Armed in M1_HOVER: SET_HOVER = 1360 ignored too -> still the NVS-loaded 1820
+    np.flags = kRcFlagSetHoverPwm;
+    np.hover_cal_pwm = 1360;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.04f, 0.02f, 3);
+    assert(out.armed && out.active_mode == FlightMode::M1_HOVER);
+    assert(nvs_mgr.altitude_hold().calibrated() && out.hover_from_nvs && out.nvs_hover_pwm == 1820);
+
+    // (c) The frame that disarms still sees "armed in M1" -> SET_HOVER still ignored
+    np.raw_ch[4] = 1000;
+    np.req_mode = FlightMode::M3_NORMAL;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.06f, 0.02f, 4);
+    assert(!out.armed && out.hover_from_nvs && out.nvs_hover_pwm == 1820);
+
+    // (d) Next frame, disarmed: SET_HOVER accepted -> source switches NVS -> sender, NVS target = 1360
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.08f, 0.02f, 5);
+    assert(!out.armed && nvs_mgr.altitude_hold().calibrated());
+    assert(!out.hover_from_nvs && out.nvs_hover_pwm == 1360);
+
+    // (e) Armed in M3_NORMAL: SET_HOVER accepted (this is how `h` is used on the tether)
+    np.flags = 0;
+    np.raw_ch[4] = 1900;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.10f, 0.02f, 6);
+    assert(out.armed && out.active_mode == FlightMode::M3_NORMAL && out.nvs_hover_pwm == 1360);
+    np.flags = kRcFlagSetHoverPwm;
+    np.hover_cal_pwm = 1400;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.12f, 0.02f, 7);
+    assert(out.armed && out.active_mode == FlightMode::M3_NORMAL);
+    assert(!out.hover_from_nvs && out.nvs_hover_pwm == 1400);
+
+    // (f) Armed in M4_UNLIMITED (combo): SET_HOVER = 1500 and CLEAR_HOVER both ignored
+    np.req_mode = FlightMode::M4_UNLIMITED;
+    np.flags = kRcFlagM4UnlockCombo;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.14f, 0.02f, 8);
+    assert(out.armed && out.active_mode == FlightMode::M4_UNLIMITED);
+    np.flags = kRcFlagM4UnlockCombo | kRcFlagSetHoverPwm;
+    np.hover_cal_pwm = 1500;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.16f, 0.02f, 9);
+    assert(out.armed && out.active_mode == FlightMode::M4_UNLIMITED && out.nvs_hover_pwm == 1400);
+    np.flags = kRcFlagM4UnlockCombo | kRcFlagClearHoverPwm;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.18f, 0.02f, 10);
+    assert(out.armed && nvs_mgr.altitude_hold().calibrated() && out.nvs_hover_pwm == 1400);
+
+    // (g) Disarm frame (still locked by the previous tick = armed M4): CLEAR ignored -> 1400 survives
+    np.raw_ch[4] = 1000;
+    np.req_mode = FlightMode::M3_NORMAL;
+    np.flags = kRcFlagClearHoverPwm;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.20f, 0.02f, 11);
+    assert(!out.armed);
+    assert(nvs_mgr.altitude_hold().calibrated() && out.nvs_hover_pwm == 1400);
+
+    // (h) Next frame (gpw70_udp_sender repeats CLEAR for 10 frames): disarmed -> cleared,
+    // nvs_hover_pwm = 0 (Core 0 then removes the NVS key), M1 refused!
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.22f, 0.02f, 12);
+    assert(!nvs_mgr.altitude_hold().calibrated());
+    assert(!out.hover_from_nvs && out.nvs_hover_pwm == 0);
+
+    np.flags = 0;
+    np.req_mode = FlightMode::M1_HOVER;
+    out = nvs_mgr.step(np, no_auto, level_att, s, zero_flow, 0.0f, 1.24f, 0.02f, 13);
+    assert(out.active_mode == FlightMode::M3_NORMAL && out.reason == ModeReason::DENY_NO_HOVER_CAL);
+    std::printf("[PASS] 11. NVS hover_cal_pwm [1120..1850], NVS/sender source; SET/CLEAR_HOVER locked armed in M1/M2/M4/M5, allowed in M3 or disarmed\n");
+
+    // 12. A saved hover_pwm must survive EVERY non-CLEAR path. main.cpp mirrors
+    //     step_out.nvs_hover_pwm into NVS and deletes the key when it is 0, so KILL, M0,
+    //     link loss, >60 deg tilt disarm and plain disarmed idle must keep reporting it.
+    FlightModeManager keep;
+    const bool keep_loaded = keep.load_nvs_hover_pwm(1300);
+    assert(keep_loaded);
+    float tk = 3.0f;
+    uint32_t seqk = 300;
+    auto keep_step = [&](const PilotInput& pi, const AttitudeFeedback& at) {
+        AltitudeSample sk = s;
+        sk.timestamp_s = tk;
+        const ModeStepOutput o = keep.step(pi, no_auto, at, sk, zero_flow, 0.0f, tk, 0.02f, seqk++);
+        tk += 0.02f;
+        assert(keep.altitude_hold().calibrated());
+        assert(o.hover_from_nvs && o.nvs_hover_pwm == 1300);
+        return o;
+    };
+    PilotInput kp{};
+    kp.rc_silence_ms = 0;
+    kp.req_mode = FlightMode::M0_SENSORS;
+    ModeStepOutput ko = keep_step(kp, level_att);                 // disarmed idle in M0
+    kp.req_mode = FlightMode::M3_NORMAL;
+    ko = keep_step(kp, level_att);                                // disarmed idle in M3
+    kp.raw_ch[4] = 1900;
+    ko = keep_step(kp, level_att);                                // armed in M3
+    assert(ko.armed);
+    kp.rc_silence_ms = 900;                                       // > rc_disarm_gap_ms (800)
+    ko = keep_step(kp, level_att);                                // link loss -> STAGE2 disarm
+    assert(!ko.armed && ko.reason == ModeReason::LINK_LOSS_DISARM);
+    kp.rc_silence_ms = 0;
+    kp.raw_ch[4] = 1000;
+    ko = keep_step(kp, level_att);                                // link back, disarmed
+    kp.raw_ch[4] = 1900;
+    ko = keep_step(kp, level_att);                                // re-armed
+    assert(ko.armed);
+    ko = keep_step(kp, crash_att);                                // >60 deg -> disarm + kill latch
+    assert(!ko.armed && ko.reason == ModeReason::TILT_OVER_60_DISARM);
+    kp.raw_ch[4] = 1000;
+    ko = keep_step(kp, level_att);                                // kill released at min throttle
+    kp.raw_ch[4] = 1900;
+    ko = keep_step(kp, level_att);                                // re-armed again
+    assert(ko.armed);
+    kp.flags = kRcFlagKill;
+    ko = keep_step(kp, level_att);                                // explicit KILL
+    assert(!ko.armed && ko.reason == ModeReason::KILL_SWITCH);
+    kp.flags = 0;
+    kp.raw_ch[4] = 1000;
+    ko = keep_step(kp, level_att);                                // kill released
+    kp.req_mode = FlightMode::M0_SENSORS;
+    ko = keep_step(kp, level_att);                                // back to M0 SENSORS
+    assert(!ko.armed);
+    std::printf("[PASS] 12. NVS hover_pwm survives KILL / link loss / >60 deg / M0 / idle (never auto-erased)\n");
+
+    // ======================= Two-stage RC failsafe (STAGE1 RC HOLD -> STAGE2 DISARM) =======================
+
+    // 13. Thresholds 200 / 800 ms, fail-safe defaults, STAGE2 = plain DISARM without kill latch
+    {
+        const auto& cfg = chong_fly::config::kDefaultFlightConfig;
+        assert(cfg.rc_hold_gap_ms == 200u && cfg.rc_disarm_gap_ms == 800u);
+        assert(std::abs(cfg.rc_hold_throttle_slide_us_per_s - 150.0f) < 1e-4f);
+        const FlightModeManager sm;
+        assert(sm.rc_link_stage(0) == RcLinkStage::OK && sm.rc_link_stage(170) == RcLinkStage::OK);
+        assert(sm.rc_link_stage(200) == RcLinkStage::OK && sm.rc_link_stage(201) == RcLinkStage::HOLD);
+        assert(sm.rc_link_stage(800) == RcLinkStage::HOLD && sm.rc_link_stage(801) == RcLinkStage::DISARM);
+        assert(sm.rc_link_stage(0xFFFFFFFFu) == RcLinkStage::DISARM);
+        assert(PilotInput{}.rc_silence_ms == 0xFFFFFFFFu);  // a forgotten assignment means "no link" -> DISARM
+
+        Rig r;  // armed in M3, sticks deflected, mid throttle
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        r.pin.raw_ch[0] = 1700;
+        r.pin.raw_ch[1] = 1350;
+        r.pin.raw_ch[3] = 1600;
+        r.pin.raw_ch[2] = 1500;
+        for (int i = 0; i < 80; ++i) o = r.step(0);
+        assert(o.crsf_ch[2] > 1450 && o.crsf_ch[0] > 1500 && o.crsf_ch[1] < 1500 && o.crsf_ch[3] > 1500);
+
+        o = r.step(170);  // a 170 ms gap: nothing happens, the craft keeps following the sticks
+        assert(o.armed && !o.rc_hold && o.rc_stage == RcLinkStage::OK && o.crsf_ch[0] > 1500);
+        o = r.step(200);  // exactly 200 ms is still normal (the threshold is "greater than")
+        assert(o.armed && !o.rc_hold && o.crsf_ch[0] > 1500);
+        o = r.step(201);  // STAGE1: armed, sticks centred, ARM kept, no disarm, no kill latch
+        assert(o.armed && o.rc_hold && o.rc_stage == RcLinkStage::HOLD);
+        assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500 && o.crsf_ch[4] == 1900);
+        assert(!o.kill_latched && o.reason != ModeReason::LINK_LOSS_DISARM);
+        o = r.step(800);
+        assert(o.armed && o.rc_hold);
+        o = r.step(801);  // STAGE2: DISARM like before, but WITHOUT latching kill
+        assert(!o.armed && !o.rc_hold && o.rc_stage == RcLinkStage::DISARM);
+        assert(o.reason == ModeReason::LINK_LOSS_DISARM && !o.kill_latched);
+        assert(o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+        o = r.step(0);  // RC is back; the throttle stick is still mid -> no re-arm
+        assert(!o.armed);
+        r.pin.raw_ch[2] = 1000;  // ARM switch is still up and the stick is low: NO re-arm by level any more (ARM edge, test 21)
+        o = r.step(0);
+        assert(!o.armed && !o.kill_latched);
+        r.pin.raw_ch[4] = 1000;  // ARM switch low, then up again: re-arms (no KILL reset needed)
+        o = r.step(0);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && !o.kill_latched);
+
+        Rig q;  // a single 900 ms silence from normal flight disarms at once
+        q.pin.req_mode = FlightMode::M3_NORMAL;
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        o = q.step(0);
+        assert(o.armed);
+        o = q.step(900);
+        assert(!o.armed && o.reason == ModeReason::LINK_LOSS_DISARM && !o.kill_latched);
+    }
+    std::printf("[PASS] 13. Failsafe thresholds: 170/200 ms normal, 201..800 ms STAGE1 hold, >800 ms DISARM (no kill latch)\n");
+
+    // 14. M3 STAGE1: throttle slides down 150 us/s from the CURRENT value, floor = motor idle, never upwards;
+    //     returning after 500 ms resumes through the normal 1200 us/s slew (no jump)
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.raw_ch[0] = 1700;
+        r.pin.raw_ch[2] = 1500;
+        for (int i = 0; i < 80; ++i) o = r.step(0);
+        const uint16_t cruise = o.crsf_ch[2];
+        assert(cruise >= 1460 && cruise <= 1465);
+
+        uint16_t prev = cruise;
+        for (uint32_t sil = 220; sil <= 500; sil += 20) {  // 15 ticks = 300 ms inside a 500 ms outage
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold && o.crsf_ch[0] == 1500 && o.crsf_ch[4] == 1900);
+            assert(o.crsf_ch[2] <= prev && prev - o.crsf_ch[2] <= 4);  // 150 us/s = 3 us per 20 ms tick (+1 rounding)
+            prev = o.crsf_ch[2];
+        }
+        const int slid = static_cast<int>(cruise) - static_cast<int>(prev);
+        assert(slid >= 43 && slid <= 47);  // 15 ticks * 3 us = 45 us
+
+        o = r.step(0);  // link back: continues from the slid-down value, climbs at most 24 us/tick, sticks live at once
+        assert(!o.rc_hold && o.armed && o.rc_stage == RcLinkStage::OK && o.crsf_ch[0] > 1500);
+        assert(o.crsf_ch[2] >= prev && o.crsf_ch[2] - prev <= 25);
+        uint16_t last = o.crsf_ch[2];
+        for (int i = 0; i < 6; ++i) {
+            o = r.step(0);
+            assert(o.crsf_ch[2] >= last && o.crsf_ch[2] - last <= 25);
+            last = o.crsf_ch[2];
+        }
+        assert(last == cruise);  // back to the pilot's throttle
+
+        // Floor: with the throttle only a few us above idle (1090) the slide stops AT idle
+        Rig low;
+        low.pin.req_mode = FlightMode::M3_NORMAL;
+        low.pin.raw_ch[4] = 1900;
+        o = low.step(0);
+        o = low.step(0);
+        low.pin.raw_ch[2] = 1109;  // -> ~1094 us
+        for (int i = 0; i < 40; ++i) o = low.step(0);
+        assert(o.crsf_ch[2] > 1090 && o.crsf_ch[2] < 1100);
+        prev = o.crsf_ch[2];
+        for (uint32_t sil = 220; sil <= 700; sil += 20) {
+            o = low.step(sil);
+            assert(o.rc_hold && o.crsf_ch[2] <= prev && o.crsf_ch[2] >= 1090);
+            prev = o.crsf_ch[2];
+        }
+        assert(prev == 1090);
+
+        // Below idle (armed at throttle 1000) the hold never RAISES the throttle to idle
+        Rig zero;
+        zero.pin.req_mode = FlightMode::M3_NORMAL;
+        zero.pin.raw_ch[4] = 1900;
+        o = zero.step(0);
+        o = zero.step(0);
+        assert(o.armed && o.crsf_ch[2] == 1000);
+        for (uint32_t sil = 220; sil <= 500; sil += 20) {
+            o = zero.step(sil);
+            assert(o.rc_hold && o.crsf_ch[2] == 1000);
+        }
+    }
+    std::printf("[PASS] 14. M3 hold: -150 us/s from the current throttle, floor idle 1090, never up; 500 ms outage resumes smoothly\n");
+
+    // 15. M1 STAGE1 (calibrated hover 1300): AltitudeHold holds the height measured when STAGE1 began
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M1_HOVER;
+        r.pin.flags = kRcFlagSetHoverPwm;
+        r.pin.hover_cal_pwm = 1300;
+        ModeStepOutput o = r.step(0);
+        assert(o.active_mode == FlightMode::M1_HOVER);
+        r.pin.flags = 0;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M1_HOVER);
+        r.pin.target_alt_mm = 500;
+        for (int i = 0; i < 40; ++i) o = r.step(0);
+        assert(o.target_height_mm == 500);
+        // The craft drifts up to 0.65 m (1 cm per tick: a bigger jump would be rejected as ABRUPT_RANGE_JUMP)
+        // while the pilot's target stays 0.50 m.
+        for (int i = 1; i <= 15; ++i) {
+            r.slant_m = 0.482f + 0.01f * static_cast<float>(i);
+            o = r.step(0);
+            assert(!o.alt_fail_hold && o.active_mode == FlightMode::M1_HOVER);
+        }
+        for (int i = 0; i < 10; ++i) o = r.step(0);
+        assert(std::abs(static_cast<int>(o.computed_height_mm) - 650) <= 2 && o.target_height_mm == 500);
+        r.pin.raw_ch[0] = 1650;  // sticks go stale with deflection; they must be ignored in STAGE1
+        r.pin.raw_ch[1] = 1400;
+        r.pin.raw_ch[3] = 1600;
+        uint16_t prev = o.crsf_ch[2];
+        float drift = 0.0f;
+        for (uint32_t sil = 220; sil <= 700; sil += 20) {
+            drift += 0.003f;  // the craft keeps climbing (3 mm/tick) while RC is down: the latch must not follow
+            r.slant_m = 0.632f + drift;
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold && o.active_mode == FlightMode::M1_HOVER);
+            assert(o.target_height_mm == 650);  // latched at STAGE1 start, not the pilot's 500 and not the live height
+            assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500 && o.crsf_ch[4] == 1900);
+            assert(std::abs(static_cast<int>(o.crsf_ch[2]) - static_cast<int>(prev)) <= 4);  // AltitudeHold slew
+            prev = o.crsf_ch[2];
+        }
+        assert(o.computed_height_mm > 700);  // it really did climb during the hold (target stayed at 650)
+        o = r.step(0);  // back: the pilot's target again, throttle continuous
+        assert(!o.rc_hold && o.armed && o.target_height_mm == 500);
+        assert(std::abs(static_cast<int>(o.crsf_ch[2]) - static_cast<int>(prev)) <= 4);
+    }
+    std::printf("[PASS] 15. M1 hold: height latched at STAGE1 start (650 mm, not the pilot's 500), R/P/Y centred, throttle continuous\n");
+
+    // 16. M4 STAGE1: slide down; on return a ramp (M4 is otherwise an unslewed pass-through) instead of a jump
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.req_mode = FlightMode::M4_UNLIMITED;
+        r.pin.flags = kRcFlagM4UnlockCombo;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M4_UNLIMITED);
+        r.pin.raw_ch[2] = 1600;
+        o = r.step(0);
+        assert(o.crsf_ch[2] == 1600);  // M4 passes the stick straight through
+        uint16_t prev = 1600;
+        for (uint32_t sil = 220; sil <= 700; sil += 20) {  // 25 ticks * 3 us = 75 us
+            o = r.step(sil);
+            assert(o.rc_hold && o.active_mode == FlightMode::M4_UNLIMITED);
+            assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500);
+            assert(o.crsf_ch[2] <= prev && prev - o.crsf_ch[2] <= 4);
+            prev = o.crsf_ch[2];
+        }
+        assert(prev >= 1523 && prev <= 1527);
+        r.pin.raw_ch[2] = 1900;  // the stick moved while RC was down
+        int ticks = 0;
+        do {
+            o = r.step(0);
+            ++ticks;
+            assert(!o.rc_hold && o.crsf_ch[2] > prev && o.crsf_ch[2] - prev <= 25);
+            prev = o.crsf_ch[2];
+        } while (prev != 1900 && ticks < 40);
+        assert(prev == 1900 && ticks >= 15);  // ~375 us at 24 us/tick, not one jump
+        r.pin.raw_ch[2] = 1200;               // ramp is over: plain pass-through again
+        o = r.step(0);
+        assert(o.crsf_ch[2] == 1200);
+    }
+    std::printf("[PASS] 16. M4 hold: slide down, then a 24 us/tick ramp on return (no throttle jump), pass-through afterwards\n");
+
+    // 17. KILL and >60 deg tilt stay INSTANT during STAGE1
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.raw_ch[2] = 1400;
+        for (int i = 0; i < 30; ++i) o = r.step(0);
+        o = r.step(300);
+        assert(o.armed && o.rc_hold);
+        r.pin.flags = kRcFlagKill;
+        o = r.step(300);
+        assert(!o.armed && !o.rc_hold && o.kill_latched && o.reason == ModeReason::KILL_SWITCH);
+        assert(o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+
+        Rig t2;
+        t2.pin.req_mode = FlightMode::M3_NORMAL;
+        t2.pin.raw_ch[4] = 1900;
+        o = t2.step(0);
+        o = t2.step(0);
+        t2.pin.raw_ch[2] = 1400;
+        for (int i = 0; i < 30; ++i) o = t2.step(0);
+        o = t2.step(300);
+        assert(o.armed && o.rc_hold);
+        t2.att = AttitudeFeedback{65.0f, 0.0f, true};
+        o = t2.step(300);
+        assert(!o.armed && o.kill_latched && o.reason == ModeReason::TILT_OVER_60_DISARM);
+        t2.att = AttitudeFeedback{0.0f, 0.0f, true};
+        t2.pin.raw_ch[4] = 1000;  // ARM low + throttle low would clear the latch on a healthy link ...
+        t2.pin.raw_ch[2] = 1000;
+        o = t2.step(300);         // ... but not while RC is merely in STAGE1
+        assert(!o.armed && o.kill_latched);
+        o = t2.step(0);
+        assert(!o.armed && !o.kill_latched);
+    }
+    std::printf("[PASS] 17. KILL and >60 deg tilt are instant inside STAGE1 (kill latched, as before)\n");
+
+    // 18. STAGE1 while DISARMED: stale ARM switch / mode request are ignored (no arming on a degraded link)
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        ModeStepOutput o = r.step(300);
+        assert(!o.armed && !o.rc_hold && o.rc_stage == RcLinkStage::HOLD);
+        assert(o.active_mode == FlightMode::M0_SENSORS && o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+        o = r.step(500);
+        assert(!o.armed && o.active_mode == FlightMode::M0_SENSORS);
+        o = r.step(0);  // healthy RC: the mode request and the ARM switch take effect in the same tick
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL && o.rc_stage == RcLinkStage::OK);
+
+        // Already in M3, disarmed, ARM switch just flipped up (stale in STAGE1): must NOT arm until RC is healthy
+        Rig q;
+        q.pin.req_mode = FlightMode::M3_NORMAL;
+        q.pin.raw_ch[4] = 1000;
+        for (int i = 0; i < 5; ++i) o = q.step(0);
+        assert(!o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        q.pin.raw_ch[4] = 1900;
+        for (uint32_t sil = 220; sil <= 600; sil += 20) {
+            o = q.step(sil);
+            assert(!o.armed && !o.rc_hold && o.crsf_ch[2] == 1000 && o.crsf_ch[4] == 1000);
+        }
+        o = q.step(0);
+        assert(o.armed && o.rc_stage == RcLinkStage::OK);
+    }
+    std::printf("[PASS] 18. STAGE1 while disarmed: no arming, no mode change until RC is healthy again\n");
+
+    // 19. M5 AUTO armed: STAGE1 holds the height, ignores the AUTO lease and the mode state; the
+    //     expired lease is handled normally (M2 handover) once RC is back
+    {
+        Rig r;
+        r.fresh_lease = true;
+        r.pin.req_mode = FlightMode::M1_HOVER;
+        r.pin.flags = kRcFlagSetHoverPwm | kRcFlagEnableAuto;
+        r.pin.hover_cal_pwm = 1300;
+        ModeStepOutput o = r.step(0);
+        assert(o.active_mode == FlightMode::M1_HOVER);
+        r.pin.flags = kRcFlagEnableAuto;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M1_HOVER);
+        r.pin.req_mode = FlightMode::M5_AUTO;
+        o = r.step(0);
+        o = r.step(0);
+        assert(o.active_mode == FlightMode::M5_AUTO && o.crsf_ch[0] == 1560);  // AUTO setpoint is applied
+        r.fresh_lease = false;  // the Pi stops too; its lease would expire within 30 ms
+        for (uint32_t sil = 220; sil <= 500; sil += 20) {
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold && o.active_mode == FlightMode::M5_AUTO);
+            assert(o.crsf_ch[0] == 1500 && o.crsf_ch[1] == 1500 && o.crsf_ch[3] == 1500);
+            assert(o.target_height_mm == 500);
+        }
+        r.pin.raw_ch[0] = 1750;  // deflected sticks in STAGE1 data must not trigger the stick override
+        o = r.step(520);
+        assert(o.armed && o.rc_hold && o.active_mode == FlightMode::M5_AUTO && o.crsf_ch[0] == 1500);
+        r.pin.raw_ch[0] = 1500;
+        o = r.step(0);
+        assert(!o.rc_hold && o.active_mode == FlightMode::M2_CALM && o.reason == ModeReason::AUTO_LEASE_EXPIRED);
+    }
+    std::printf("[PASS] 19. M5 hold: mode and AUTO lease frozen, height held, lease expiry handled after RC returns\n");
+
+    // 20. A STAGE1 episode that ends is invisible afterwards: repeating it gives the same result (no latched state)
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        r.pin.raw_ch[2] = 1500;
+        for (int i = 0; i < 60; ++i) o = r.step(0);
+        const uint16_t cruise = o.crsf_ch[2];
+        for (int round = 0; round < 3; ++round) {
+            for (uint32_t sil = 220; sil <= 400; sil += 20) o = r.step(sil);
+            assert(o.rc_hold && o.crsf_ch[2] < cruise);
+            for (int i = 0; i < 12; ++i) o = r.step(0);
+            assert(!o.rc_hold && o.armed && o.crsf_ch[2] == cruise);
+        }
+    }
+    std::printf("[PASS] 20. Repeated STAGE1 episodes leave no residue (throttle returns to the pilot's value every time)\n");
+
+
+    // ======================= ARM edge: after a disarm that was not the pilot's, ARM needs a low -> high edge =======================
+    auto arm_in_m3 = [](Rig& r) {  // M3, ARM high, throttle low -> armed
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        ModeStepOutput o = r.step(0);
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+        return o;
+    };
+
+    // 21. STAGE2, then RC returns with ARM still HIGH and the throttle low: the craft stays disarmed (no re-arm by
+    //     level) until ARM is seen below 1300 on a healthy-RC tick; only then does ARM >= 1700 arm it again
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        o = r.step(801);  // STAGE2
+        assert(!o.armed && o.reason == ModeReason::LINK_LOSS_DISARM && !o.kill_latched);
+        for (int i = 0; i < 100; ++i) {  // RC is back, ARM high, throttle low: 2 s of ticks, never armed
+            o = r.step(0);
+            assert(!o.armed && o.crsf_ch[4] == 1000 && o.crsf_ch[2] == 1000 && !o.kill_latched);
+        }
+        r.pin.raw_ch[4] = 1500;  // the 1300..1700 dead zone is not "low"
+        for (int i = 0; i < 5; ++i) { o = r.step(0); assert(!o.armed); }
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1300;  // exactly 1300 is not below 1300
+        o = r.step(0);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1299;  // the edge: one low tick
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[2] = 1500;  // edge seen, but the throttle stick is mid: the old throttle rule still holds
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[2] = 1000;
+        o = r.step(0);
+        assert(o.armed && o.reason == ModeReason::USER_REQ);
+
+        Rig q;  // a LOW ARM value that arrives while the RC is NOT healthy (STAGE2, STAGE1 stale) is not the edge
+        arm_in_m3(q);
+        o = q.step(801);
+        assert(!o.armed);
+        q.pin.raw_ch[4] = 1000;
+        o = q.step(900);  // STAGE2 again
+        o = q.step(300);  // STAGE1 (stale values)
+        assert(!o.armed && !o.rc_hold);
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        assert(!o.armed);
+        q.pin.raw_ch[4] = 1000;  // the first low tick on a healthy link
+        o = q.step(0);
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        assert(o.armed);
+    }
+    {   // a low ARM seen while the craft sits in M0 SENSORS is a genuine edge too (it may change mode there)
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        o = r.step(801);
+        assert(!o.armed);
+        r.pin.req_mode = FlightMode::M0_SENSORS;
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed && o.active_mode == FlightMode::M0_SENSORS);
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == FlightMode::M3_NORMAL);
+    }
+    std::printf("[PASS] 21. STAGE2 then RC back with ARM still high: stays disarmed until ARM < 1300 then >= 1700 (stale lows do not count)\n");
+
+    // 22. A PILOT disarm (ARM switch below 1700) does not need an edge: ARM high again re-arms at once
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed && o.reason == ModeReason::USER_REQ);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && o.crsf_ch[4] == 1900);
+        r.pin.raw_ch[4] = 1500;  // through the dead zone
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed);
+    }
+    std::printf("[PASS] 22. Pilot disarm -> ARM high re-arms immediately (no regression)\n");
+
+    // 23. STAGE1 (RC HOLD) and its return keep the craft armed and need no edge, even with stale ARM values
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        r.pin.raw_ch[2] = 1400;
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        for (uint32_t sil = 220; sil <= 800; sil += 20) {
+            r.pin.raw_ch[4] = (sil > 500) ? 1000 : 1900;  // a stale LOW ARM during the hold must not disarm
+            o = r.step(sil);
+            assert(o.armed && o.rc_hold);
+        }
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && !o.rc_hold && o.crsf_ch[4] == 1900);
+        for (int i = 0; i < 10; ++i) { o = r.step(0); assert(o.armed); }
+    }
+    std::printf("[PASS] 23. STAGE1 hold and return keep the craft armed with no ARM edge needed\n");
+
+    // 24. KILL and >60 deg tilt: still disarm at once, and the ARM edge is enforced after them as well
+    {
+        Rig r;
+        ModeStepOutput o = arm_in_m3(r);
+        r.pin.flags = kRcFlagKill;
+        o = r.step(0);
+        assert(!o.armed && o.kill_latched && o.reason == ModeReason::KILL_SWITCH);
+        r.pin.flags = 0;
+        for (int i = 0; i < 20; ++i) { o = r.step(0); assert(!o.armed && o.kill_latched); }  // ARM still high
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed && !o.kill_latched);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed);
+
+        Rig q;
+        arm_in_m3(q);
+        q.att = AttitudeFeedback{70.0f, 0.0f, true};
+        o = q.step(0);
+        assert(!o.armed && o.kill_latched && o.reason == ModeReason::TILT_OVER_60_DISARM);
+        q.att = AttitudeFeedback{0.0f, 0.0f, true};
+        for (int i = 0; i < 20; ++i) { o = q.step(0); assert(!o.armed && o.kill_latched); }
+        q.pin.raw_ch[4] = 1000;
+        o = q.step(0);
+        assert(!o.armed && !o.kill_latched);
+        q.pin.raw_ch[4] = 1900;
+        o = q.step(0);
+        assert(o.armed);
+
+        // KILL during STAGE1: instant as before; STAGE2 later does not change that
+        Rig k;
+        arm_in_m3(k);
+        o = k.step(300);
+        assert(o.armed && o.rc_hold);
+        k.pin.flags = kRcFlagKill;
+        o = k.step(300);
+        assert(!o.armed && o.kill_latched);
+    }
+    std::printf("[PASS] 24. KILL and tilt > 60 deg: instant disarm; ARM must go low before the craft arms again\n");
+
+    // 25. The M1 / M2 arming branch (calibrated hover + valid altimeter) is gated by the same ARM edge
+    for (const FlightMode m : {FlightMode::M1_HOVER, FlightMode::M2_CALM}) {
+        Rig r;
+        r.pin.req_mode = m;
+        r.pin.flags = kRcFlagSetHoverPwm;
+        r.pin.hover_cal_pwm = 1300;
+        ModeStepOutput o = r.step(0);
+        assert(o.active_mode == m);
+        r.pin.flags = 0;
+        r.pin.raw_ch[4] = 1900;
+        r.pin.raw_ch[2] = 1000;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == m);
+        for (int i = 0; i < 30; ++i) o = r.step(0);
+        assert(o.armed);
+        o = r.step(801);  // STAGE2
+        assert(!o.armed && o.reason == ModeReason::LINK_LOSS_DISARM);
+        for (int i = 0; i < 50; ++i) {  // healthy altimeter, calibrated hover, ARM high, throttle low
+            o = r.step(0);
+            assert(!o.armed && o.active_mode == m);
+        }
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        assert(!o.armed);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed && o.active_mode == m && o.reason == ModeReason::USER_REQ);
+    }
+    std::printf("[PASS] 25. M1 and M2 arming is gated by the ARM edge after STAGE2 as well\n");
+
+    // 26. Consequence of setting the latch in force_disarm(): before the first RC packet every tick is STAGE2
+    //     (silence = 0xFFFFFFFF), so a fresh boot also needs a low ARM tick; a first packet with ARM high does not arm
+    {
+        Rig r;
+        r.pin.req_mode = FlightMode::M3_NORMAL;
+        r.pin.raw_ch[4] = 1900;
+        ModeStepOutput o;
+        for (int i = 0; i < 10; ++i) { o = r.step(0xFFFFFFFFu); assert(!o.armed && o.rc_stage == RcLinkStage::DISARM); }
+        for (int i = 0; i < 10; ++i) { o = r.step(0); assert(!o.armed); }
+        r.pin.raw_ch[4] = 1000;
+        o = r.step(0);
+        r.pin.raw_ch[4] = 1900;
+        o = r.step(0);
+        assert(o.armed);
+    }
+    std::printf("[PASS] 26. Boot: the first packets with ARM already high do not arm; a low ARM tick is needed first\n");
+
+
+    // ---- 27-32: HoverEstimator (the sender's `h` key needs a STEADY >= 2 s window) -------------------------------------
+    // 27. The window: nothing before 2 s, the mean of the throttle after it; each criterion breaks the run on its own
+    {
+        HoverEstimator he;
+        auto feed = [&](HoverEstimator& e, int ticks, float h, float cosv, float vz, float thr, bool valid = true, float dt = 0.02f) {
+            for (int i = 0; i < ticks; ++i) e.update(valid, h, cosv, vz, thr, dt);
+        };
+        feed(he, 100, 0.5f, 1.0f, 0.0f, 1500.0f);                 // 99 intervals = 1.98 s
+        assert(he.pwm() == 0 && he.samples() == 0);               // NOT yet: the old EMA published after the very first tick
+        feed(he, 2, 0.5f, 1.0f, 0.0f, 1500.0f);
+        assert(he.pwm() == 1500 && he.samples() == 102);
+        // boundaries: inclusive 0.25 / 1.0 m and 1120 us, strict |vz| < 0.08 and spread < 20
+        HoverEstimator lo;  feed(lo, 120, 0.25f, 1.0f, 0.079f, 1120.0f);  assert(lo.pwm() == 1120);
+        HoverEstimator hi;  feed(hi, 120, 1.0f, 0.85f, -0.079f, 1600.0f); assert(hi.pwm() == 1600);
+        // every violation, applied to every tick, never yields an estimate
+        HoverEstimator a;   feed(a, 300, 0.24f, 1.0f, 0.0f, 1500.0f);         assert(a.pwm() == 0);   // too low (ground effect)
+        HoverEstimator b;   feed(b, 300, 1.01f, 1.0f, 0.0f, 1500.0f);         assert(b.pwm() == 0);   // too high
+        HoverEstimator c;   feed(c, 300, 0.5f, 1.0f, 0.08f, 1500.0f);         assert(c.pwm() == 0);   // |vz| == 0.08 is not < 0.08
+        HoverEstimator d;   feed(d, 300, 0.5f, 1.0f, -0.09f, 1500.0f);        assert(d.pwm() == 0);   // descending
+        HoverEstimator e;   feed(e, 300, 0.5f, 0.84f, 0.0f, 1500.0f);         assert(e.pwm() == 0);   // tilted
+        HoverEstimator f;   feed(f, 300, 0.5f, 1.0f, 0.0f, 1119.0f);          assert(f.pwm() == 0);   // below 1120 us
+        HoverEstimator g;   feed(g, 300, 0.5f, 1.0f, 0.0f, 1500.0f, false);   assert(g.pwm() == 0);   // invalid sample
+        HoverEstimator h;   feed(h, 300, 0.5f, 1.0f, 0.0f, 1500.0f, true, 0.11f); assert(h.pwm() == 0); // loop gap > 100 ms
+        HoverEstimator n;   feed(n, 300, NAN, 1.0f, 0.0f, 1500.0f);           assert(n.pwm() == 0);   // garbage
+        // one bad tick in the middle restarts the 2 s
+        // the run time is the REAL time (dt), not a tick count: 44 ticks of 40 ms = 1.72 s, 52 ticks = 2.04 s
+        HoverEstimator slow;
+        feed(slow, 44, 0.5f, 1.0f, 0.0f, 1500.0f, true, 0.04f);
+        assert(slow.pwm() == 0);
+        feed(slow, 8, 0.5f, 1.0f, 0.0f, 1500.0f, true, 0.04f);
+        assert(slow.pwm() == 1500);
+        HoverEstimator r;
+        feed(r, 90, 0.5f, 1.0f, 0.0f, 1500.0f);
+        r.update(true, 0.5f, 1.0f, 0.2f, 1500.0f, 0.02f);          // a vz spike
+        feed(r, 90, 0.5f, 1.0f, 0.0f, 1500.0f);
+        assert(r.pwm() == 0);                                       // 90 + 90 ticks, but never 100 in a row
+        feed(r, 15, 0.5f, 1.0f, 0.0f, 1500.0f);
+        assert(r.pwm() == 1500);
+    }
+    std::printf("[PASS] 27. HoverEstimator: >= 2 s steady window, every criterion breaks it, bounds inclusive/strict as specified\n");
+
+    // 28. Throttle spread < 20 us over the WHOLE run; a violation restarts the run AT that tick (no mixing of old samples)
+    {
+        auto feed = [](HoverEstimator& e, int ticks, float thr) { for (int i = 0; i < ticks; ++i) e.update(true, 0.5f, 1.0f, 0.0f, thr, 0.02f); };
+        HoverEstimator a;                                           // 1500 / 1519: spread 19 -> valid, mean of the real samples
+        for (int i = 0; i < 120; ++i) a.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1519.0f : 1500.0f, 0.02f);
+        assert(a.pwm() == 1510 || a.pwm() == 1509);
+        HoverEstimator b;                                           // 1500 / 1520: spread 20 -> restarts every other tick, never valid
+        for (int i = 0; i < 600; ++i) b.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1520.0f : 1500.0f, 0.02f);
+        assert(b.pwm() == 0);
+        HoverEstimator c;                                           // 1.5 s at 1500, then a step to 1525: the estimate is 1525 only
+        feed(c, 75, 1500.0f);
+        feed(c, 60, 1525.0f);
+        assert(c.pwm() == 0);                                       // 1.18 s after the step: not valid yet
+        feed(c, 50, 1525.0f);
+        assert(c.pwm() == 1525);                                    // never a blend with the 1500 samples
+        HoverEstimator d;                                           // slow drift: 1 us per 0.1 s -> the spread passes 20 after 2 s
+        for (int i = 0; i < 400; ++i) d.update(true, 0.5f, 1.0f, 0.0f, 1500.0f + 0.2f * static_cast<float>(i), 0.02f);
+        assert(d.pwm() == 0 || d.run_seconds() < 2.2f);             // a run that grows past a 20 us band is cut, not averaged
+    }
+    std::printf("[PASS] 28. HoverEstimator: spread < 20 us over the run; a violation restarts the run at that tick\n");
+
+    // 29. Hold time (our choice, 5 s) after the window broke, refresh by a new window, reset() clears at once
+    {
+        HoverEstimator he;
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 245; ++i) he.update(true, 0.5f, 1.0f, 0.3f, 1500.0f, 0.02f);   // 4.9 s of vz = 0.3
+        assert(he.pwm() == 1500);                                   // still published
+        for (int i = 0; i < 10; ++i) he.update(true, 0.5f, 1.0f, 0.3f, 1500.0f, 0.02f);   // 5.1 s
+        assert(he.pwm() == 0 && he.samples() == 0);
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1480.0f, 0.02f);
+        assert(he.pwm() == 1480);
+        he.reset();
+        assert(he.pwm() == 0 && he.samples() == 0 && he.run_seconds() == 0.0f);
+        // the hold timer also runs while the conditions are fine but the run keeps restarting (throttle jitter >= 20 us)
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 245; ++i) he.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1530.0f : 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);                                   // 4.9 s
+        for (int i = 0; i < 10; ++i) he.update(true, 0.5f, 1.0f, 0.0f, (i % 2) ? 1530.0f : 1500.0f, 0.02f);
+        assert(he.pwm() == 0);                                      // 5.1 s: expired although every tick was otherwise fine
+        // a garbage dt must not freeze the hold timer (NaN would never compare greater than hold_s)
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 300; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, NAN);
+        assert(he.pwm() == 0);
+        he.reset();
+        // a new window completing inside the hold time replaces the old estimate
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1500.0f, 0.02f);
+        for (int i = 0; i < 100; ++i) he.update(true, 0.5f, 1.0f, 0.3f, 1500.0f, 0.02f);  // 2 s of drift: held
+        assert(he.pwm() == 1500);
+        for (int i = 0; i < 110; ++i) he.update(true, 0.5f, 1.0f, 0.0f, 1540.0f, 0.02f);
+        assert(he.pwm() == 1540);
+    }
+    std::printf("[PASS] 29. HoverEstimator: 5 s hold after the window, replaced by a new window, reset() clears at once\n");
+
+    // 30. Through the mode manager: M3, armed, 0.50 m. The estimate is the post-expo throttle command (stick 1500 -> 1462.5)
+    {
+        Rig r;
+        arm_in_m3(r);
+        r.pin.raw_ch[2] = 1500;
+        ModeStepOutput o;
+        int settled = -1, first_valid = -1;                    // tick numbers: the throttle reaches 1462.5 / the estimate appears
+        for (int i = 0; i < 200; ++i) {
+            o = r.step(0);
+            if (settled < 0 && o.crsf_ch[2] >= 1462) settled = i;
+            if (first_valid < 0 && o.hover_est_pwm != 0) first_valid = i;
+            if (settled < 0) assert(o.hover_est_pwm == 0);      // while the throttle slews (24 us/tick) no run can complete
+        }
+        assert(settled >= 15 && settled <= 25);                 // 462.5 us at 1200 us/s
+        assert(first_valid - settled >= 99 && first_valid - settled <= 102);   // 2.0 s of 20 ms ticks after it settled
+        assert((o.hover_est_pwm == 1462 || o.hover_est_pwm == 1463) && o.hover_est_samples > 100);  // the post-expo command 1462.5 (float mean: +-1 us)
+        // changing the stick by 15 us keeps the spread under 20 us: the run goes on; by 40 us it restarts
+        r.pin.raw_ch[2] = 1515;
+        for (int i = 0; i < 20; ++i) o = r.step(0);
+        assert(o.hover_est_pwm != 0);
+    }
+    std::printf("[PASS] 30. M3 armed: the estimate appears ~2 s after the throttle settles and equals the post-expo command\n");
+
+    // 31. The estimate is cleared at once by every non-M3-armed tick: disarm, RC HOLD, KILL, tilt cut-off, leaving M3
+    {
+        auto settle = [&](Rig& r) {
+            arm_in_m3(r);
+            r.pin.raw_ch[2] = 1500;
+            ModeStepOutput o;
+            for (int i = 0; i < 160; ++i) o = r.step(0);
+            assert(o.hover_est_pwm != 0);
+        };
+        {   Rig r; settle(r);                                   // pilot disarm
+            r.pin.raw_ch[4] = 1000;
+            ModeStepOutput o = r.step(0);
+            assert(!o.armed && o.hover_est_pwm == 0 && o.hover_est_samples == 0);
+            r.pin.raw_ch[4] = 1900; r.pin.raw_ch[2] = 1000; o = r.step(0); o = r.step(0); assert(o.armed && o.hover_est_pwm == 0); }
+        {   Rig r; settle(r);                                   // RC HOLD (STAGE1): cleared; 2 s needed again afterwards
+            ModeStepOutput o = r.step(300);
+            assert(o.armed && o.rc_hold && o.hover_est_pwm == 0);
+            o = r.step(0);
+            for (int i = 0; i < 90; ++i) o = r.step(0);
+            assert(o.hover_est_pwm == 0);
+            for (int i = 0; i < 20; ++i) o = r.step(0);
+            assert(o.hover_est_pwm != 0); }
+        {   Rig r; settle(r);                                   // KILL
+            r.pin.flags = kRcFlagKill;
+            ModeStepOutput o = r.step(0);
+            assert(!o.armed && o.kill_latched && o.hover_est_pwm == 0 && o.hover_est_samples == 0); }
+        {   Rig r; settle(r);                                   // STAGE2
+            ModeStepOutput o = r.step(900);
+            assert(!o.armed && o.hover_est_pwm == 0); }
+        {   Rig r; settle(r);                                   // tilt > 60 deg (the attitude feedback drives the cut-off)
+            r.att = AttitudeFeedback{70.0f, 0.0f, true};
+            ModeStepOutput o = r.step(0);
+            assert(!o.armed && o.hover_est_pwm == 0); }
+        {   Rig r; settle(r);                                   // armed in another mode: M4 (more permissive) -> no estimate
+            r.pin.req_mode = FlightMode::M4_UNLIMITED;
+            r.pin.flags = kRcFlagM4UnlockCombo;
+            ModeStepOutput o;
+            for (int i = 0; i < 5; ++i) o = r.step(0);
+            assert(o.armed && o.active_mode == FlightMode::M4_UNLIMITED && o.hover_est_pwm == 0); }
+    }
+    std::printf("[PASS] 31. The estimate is cleared at once on disarm / RC HOLD / KILL / STAGE2 / tilt / leaving M3\n");
+
+    // 32. Through the mode manager: height, vz, invalid sample and tilt each keep the estimate from ever appearing
+    {
+        struct Case { const char* name; float slant; float vz; bool valid; float roll; float dt; };
+        const Case cases[] = {
+            {"too low (0.218 m)", 0.200f, 0.0f, true, 0.0f, 0.02f},
+            {"too high (1.218 m)", 1.200f, 0.0f, true, 0.0f, 0.02f},
+            {"climbing 0.20 m/s", 0.482f, 0.20f, true, 0.0f, 0.02f},
+            {"vz 0.09 m/s", 0.482f, 0.09f, true, 0.0f, 0.02f},
+            {"invalid altitude sample", 0.482f, 0.0f, false, 0.0f, 0.02f},
+            {"tilted 40 deg", 0.482f, 0.0f, true, 0.70f, 0.02f},
+            {"control loop stalled (dt 0.12 s)", 0.482f, 0.0f, true, 0.0f, 0.12f},
+        };
+        for (const Case& c : cases) {
+            Rig r;
+            arm_in_m3(r);
+            r.pin.raw_ch[2] = 1500;
+            r.slant_m = c.slant; r.vz_mps = c.vz; r.sample_valid = c.valid; r.roll_rad = c.roll; r.dt_s = c.dt;
+            ModeStepOutput o;
+            for (int i = 0; i < 400; ++i) { o = r.step(0); assert(o.armed && o.active_mode == FlightMode::M3_NORMAL); assert(o.hover_est_pwm == 0); }
+            std::printf("    (%s: no estimate in 8 s, as required)\n", c.name);
+        }
+        // the same flight with 0.079 m/s is accepted
+        Rig ok;
+        arm_in_m3(ok);
+        ok.pin.raw_ch[2] = 1500;
+        ok.vz_mps = 0.079f;
+        ModeStepOutput o;
+        for (int i = 0; i < 200; ++i) o = ok.step(0);
+        assert(o.armed && o.hover_est_pwm != 0);
+    }
+    std::printf("[PASS] 32. Height 0.25-1.0 m, |vz| < 0.08, a valid sample and tilt are all required\n");
+
+    // 33. Wi-Fi TX power cap in flight_pins.hpp: IDF units (0.25 dBm, [8, 84]) and inside the requested 8.5..11 dBm
+    {
+        const int q = chong_fly::config::kDefaultFlightConfig.wifi_tx_power_qdbm;
+        assert(q >= 8 && q <= 84);
+        assert(q >= 34 && q <= 44);                             // 8.5 dBm = 34, 11 dBm = 44
+        // esp_wifi.h: [34,43] -> an actual 34 (8.5 dBm); the cap must be a value the IDF reports back unchanged
+        assert(q == 34);
+    }
+    std::printf("[PASS] 33. wifi_tx_power_qdbm = 34 (8.5 dBm), within IDF range and the requested 8.5-11 dBm\n");
+
+    std::printf("=== ALL HOST FLIGHT MODE TESTS PASSED (33/33) ===\n");
     return 0;
 }

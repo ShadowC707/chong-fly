@@ -4,12 +4,13 @@
 Читає CSV з gpw70_udp_sender.py --log (або flight_logger.py) і будує PNG:
   1. Стіки геймпада (або, якщо їх немає в CSV, канали, що пішли в Betaflight)
   2. Натиснуті кнопки (A, B, X, Y, LB, Back, Start, RT) + KILL
-  3. Команда на кожен мотор (MSP_MOTOR)
-  4. Оберти кожного мотора (RPM)
-  5. Відхилення команди кожного мотора від середньої, %  <- слабкий мотор тут видно найкраще:
+  3. Зв'язок Wi-Fi / RC: rc_gap_ms (і max за 1 с), RSSI (dBm) та події link-loss
+  4. Команда на кожен мотор (MSP_MOTOR)
+  5. Оберти кожного мотора (RPM)
+  6. Відхилення команди кожного мотора від середньої, %  <- слабкий мотор тут видно найкраще:
      Betaflight доливає йому газу, щоб утримати горизонт
-  6. Відхилення RPM від середнього, %
-  7. Нахил (roll/pitch) і напруга батареї
+  7. Відхилення RPM від середнього, %
+  8. Нахил (roll/pitch) і напруга батареї
 
 Запуск:
   python3 tools/bench/plot_flight.py logs/flight_XXXX.csv
@@ -100,6 +101,72 @@ def deviations(rows, key_fmt, valid):
     return dev
 
 
+def detect_link_loss_indices(rows: list[dict]) -> tuple[list[int], list[int]]:
+    """Повертає (усі події link-loss, події під час ARM) за індексами рядків."""
+    all_ev, arm_ev = [], []
+    has_tot = has(rows, "link_loss_total")
+    has_arm = has(rows, "link_loss_while_armed")
+    for i in range(1, len(rows)):
+        prev_r, cur_r = rows[i - 1], rows[i]
+        if has_tot:
+            dtot = fnum(cur_r.get("link_loss_total"), 0) - fnum(prev_r.get("link_loss_total"), 0)
+            darm = (
+                fnum(cur_r.get("link_loss_while_armed"), 0) - fnum(prev_r.get("link_loss_while_armed"), 0)
+                if has_arm else 0
+            )
+            if dtot > 0:
+                all_ev.append(i)
+                if darm > 0:
+                    arm_ev.append(i)
+        else:
+            # Fallback для старих CSV без лічильника link_loss_total
+            prev_arm = fnum(prev_r.get("armed"), 0) > 0
+            cur_arm = fnum(cur_r.get("armed"), 0) > 0
+            if cur_r.get("reason") == "LINK_LOSS_DISARM" and (
+                prev_r.get("reason") != "LINK_LOSS_DISARM" or (prev_arm and not cur_arm)
+            ):
+                all_ev.append(i)
+                if prev_arm:
+                    arm_ev.append(i)
+    return all_ev, arm_ev
+
+
+def link_summary(rows: list[dict], rc_gaps: list[float], loss_idx: list[int], loss_arm_idx: list[int]):
+    print("\n=== Підсумок по зв'язку Wi-Fi / RC ===")
+    valid_gaps = [g for g in rc_gaps if not math.isnan(g)]
+    max_gap_col = max([fnum(r.get("max_rc_gap_ms"), math.nan) for r in rows], default=math.nan)
+    max_gap = max_gap_col if not math.isnan(max_gap_col) else (max(valid_gaps) if valid_gaps else math.nan)
+    tot_end = (
+        int(fnum(rows[-1].get("link_loss_total"), 0))
+        if has(rows, "link_loss_total") else len(loss_idx)
+    )
+    arm_end = (
+        int(fnum(rows[-1].get("link_loss_while_armed"), 0))
+        if has(rows, "link_loss_while_armed") else len(loss_arm_idx)
+    )
+    rssis = [
+        fnum(r.get("wifi_rssi_dbm")) for r in rows
+        if not math.isnan(fnum(r.get("wifi_rssi_dbm"))) and fnum(r.get("wifi_rssi_dbm")) > -127
+    ]
+    rssi_str = f"середній {sum(rssis)/len(rssis):.1f} dBm, мін {min(rssis):.0f} dBm" if rssis else "N/A"
+    print(
+        f"link_loss_total={tot_end} (у вікні: {len(loss_idx)}), "
+        f"link_loss_while_armed={arm_end} (у вікні: {len(loss_arm_idx)}) | "
+        f"max_rc_gap_ms={max_gap:.0f} мс | RSSI: {rssi_str}"
+    )
+    if has(rows, "uptime_s"):
+        up0, up1 = fnum(rows[0].get("uptime_s")), fnum(rows[-1].get("uptime_s"))
+        ups = [fnum(r.get("uptime_ms"), fnum(r.get("uptime_s")) * 1000.0) for r in rows]
+        mono = all(b >= a for a, b in zip(ups, ups[1:]) if not (math.isnan(a) or math.isnan(b)))
+        b0 = int(fnum(rows[0].get("boot_count"), 0)) if has(rows, "boot_count") else 0
+        b1 = int(fnum(rows[-1].get("boot_count"), 0)) if has(rows, "boot_count") else 0
+        rst = rows[-1].get("reset_reason") or "N/A"
+        print(
+            f"ESP uptime: {up0:.2f} -> {up1:.2f} с ({'монотонно' if mono else 'БУВ СКИД!'}), "
+            f"boot_count: {b0} -> {b1}, reset_reason={rst}"
+        )
+
+
 def summary(rows, t, valid, cmd_dev, rpm_dev):
     print("\n=== Підсумок по моторах (лише заармлено, усі RPM > %d) ===" % MIN_RPM)
     n = sum(valid)
@@ -154,9 +221,16 @@ def main():
              for i in range(len(rows))]
     cmd_dev = deviations(rows, "m{}", valid)
     rpm_dev = deviations(rows, "rpm{}", valid)
+    loss_idx, loss_arm_idx = detect_link_loss_indices(rows)
+    if has(rows, "rc_gap_ms"):
+        rc_gaps = col(rows, "rc_gap_ms")
+        gap_label = "rc_gap_ms (інтервал/вік RC)"
+    else:
+        rc_gaps = [0.0] + [max(0.0, (t[i] - t[i - 1]) * 1000.0) for i in range(1, len(t))]
+        gap_label = "Δt телеметрії, мс (rc_gap_ms відсутній у старому CSV)"
 
-    fig, ax = plt.subplots(7, 1, figsize=(14, 19), sharex=True,
-                           gridspec_kw={"height_ratios": [1.3, 0.9, 1.2, 1.2, 1.1, 1.1, 1.0]})
+    fig, ax = plt.subplots(8, 1, figsize=(14, 21.5), sharex=True,
+                           gridspec_kw={"height_ratios": [1.3, 0.9, 1.15, 1.2, 1.2, 1.1, 1.1, 1.0]})
     fig.suptitle(f"chong-fly — {args.csv.name}", fontsize=14)
 
     def shade(a):
@@ -183,6 +257,8 @@ def main():
             a.plot(t, col(rows, key), c=c, ls=ls, lw=1.6, label=names[k])
     if has(rows, "crsf_t") and src.startswith("gp_"):
         a.plot(t, col(rows, "crsf_t"), c="#898781", lw=1.2, alpha=0.8, label="газ після ESP (slew)")
+    for idx in loss_idx:
+        a.axvline(t[idx], c="#e34948", lw=1.0, ls="--", alpha=0.55)
     a.set_ylim(950, 2050)
     a.set_title(title, loc="left")
     a.legend(loc="upper right", ncol=5, fontsize=9)
@@ -222,6 +298,38 @@ def main():
                 last = r.get("mode")
     shade(a)
 
+    # 3. Панель зв'язку: rc_gap_ms, RSSI та події link-loss
+    a = ax[2]
+    a.plot(t, rc_gaps, c="#d95f02", lw=1.4, label=gap_label)
+    if has(rows, "max_rc_gap_1s_ms"):
+        a.plot(t, col(rows, "max_rc_gap_1s_ms"), c="#7570b3", lw=1.1, ls="--", alpha=0.8, label="max rc_gap за 1 с")
+    valid_gaps = [g for g in rc_gaps if not math.isnan(g)]
+    peak_gap = max(valid_gaps) if valid_gaps else 25.0
+    if peak_gap >= 80.0 or loss_idx:
+        a.axhline(200.0, c="#e34948", lw=1.1, ls=":", label="поріг watchdog (200 мс)")
+        a.set_ylim(0, max(230.0, peak_gap * 1.12))
+    else:
+        a.axhline(100.0, c="#eda100", lw=1.0, ls=":", label="цільова межа (<100 мс)")
+        a.set_ylim(0, max(110.0, peak_gap * 1.25))
+    for k_ev, idx in enumerate(loss_idx):
+        is_arm_ev = idx in loss_arm_idx
+        lbl = f"link-loss ({len(loss_idx)} всього, {len(loss_arm_idx)} в ARM)" if k_ev == 0 else None
+        a.axvline(t[idx], c="#e34948", lw=1.6 if is_arm_ev else 1.2, ls="--", alpha=0.9, label=lbl)
+    a.set_ylabel("мс")
+    a.legend(loc="upper left", ncol=3, fontsize=9)
+    shade(a)
+    if has(rows, "wifi_rssi_dbm"):
+        rssi_vals = [
+            v if (not math.isnan(v) and v > -127) else math.nan
+            for v in col(rows, "wifi_rssi_dbm")
+        ]
+        if any(not math.isnan(v) for v in rssi_vals):
+            b_rf = a.twinx()
+            b_rf.plot(t, rssi_vals, c="#2a78d6", lw=1.2, alpha=0.85, label="RSSI, dBm")
+            b_rf.set_ylabel("RSSI, dBm", color="#2a78d6")
+            b_rf.legend(loc="upper right", fontsize=9)
+    a.set_title("Зв'язок Wi-Fi / RC: інтервал пакетів rc_gap_ms, RSSI та події link-loss", loc="left")
+
     def motor_lines(a, key_fmt, ylabel, data=None):
         for m, (code, name, c, ls) in MOTORS.items():
             ys = data[m] if data else col(rows, key_fmt.format(m))
@@ -231,19 +339,19 @@ def main():
         a.legend(loc="lower right", ncol=4, fontsize=9)
         shade(a)
 
-    motor_lines(ax[2], "m{}", "µs")
-    ax[2].set_title("Команда на мотори від Betaflight (MSP_MOTOR)", loc="left")
-    motor_lines(ax[3], "rpm{}", "RPM")
-    ax[3].set_title("Оберти моторів (DShot telemetry, ~10 Гц)", loc="left")
-    motor_lines(ax[4], None, "%", cmd_dev)
-    ax[4].axhline(0, c="#c3c2b7", lw=1)
-    ax[4].set_title("Команда мотора відносно середньої, % (вище нуля = Betaflight його «доганяє»)", loc="left")
-    motor_lines(ax[5], None, "%", rpm_dev)
+    motor_lines(ax[3], "m{}", "µs")
+    ax[3].set_title("Команда на мотори від Betaflight (MSP_MOTOR)", loc="left")
+    motor_lines(ax[4], "rpm{}", "RPM")
+    ax[4].set_title("Оберти моторів (DShot telemetry, ~10 Гц)", loc="left")
+    motor_lines(ax[5], None, "%", cmd_dev)
     ax[5].axhline(0, c="#c3c2b7", lw=1)
-    ax[5].set_title("RPM мотора відносно середнього, %", loc="left")
+    ax[5].set_title("Команда мотора відносно середньої, % (вище нуля = Betaflight його «доганяє»)", loc="left")
+    motor_lines(ax[6], None, "%", rpm_dev)
+    ax[6].axhline(0, c="#c3c2b7", lw=1)
+    ax[6].set_title("RPM мотора відносно середнього, %", loc="left")
 
-    # 7. Нахил і батарея
-    a = ax[6]
+    # 8. Нахил і батарея
+    a = ax[7]
     a.plot(t, col(rows, "roll_deg"), c="#008300", lw=1.5, label="roll, ° (+ вправо)")
     a.plot(t, col(rows, "pitch_deg"), c="#e87ba4", ls="-.", lw=1.5, label="pitch, ° (+ носом вниз)")
     a.axhline(0, c="#c3c2b7", lw=1)
@@ -262,6 +370,7 @@ def main():
     out = args.out or args.csv.with_suffix(".png")
     fig.savefig(out, dpi=110)
     print(f"Графік: {out}")
+    link_summary(rows, rc_gaps, loss_idx, loss_arm_idx)
     summary(rows, t, valid, cmd_dev, rpm_dev)
     if args.show:
         plt.show()

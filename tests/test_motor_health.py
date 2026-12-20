@@ -186,3 +186,81 @@ def test_analyze_startup_attempt_healthy_vs_failed() -> None:
     assert res_tear["failed"] is True
     assert res_tear["reason"] in ("stutter_on_idle", "stalled_after_start")
 
+
+
+def test_stable_startup_ms_reveals_stutter_that_first_valid_hides() -> None:
+    t_s = [round(i * 0.02, 4) for i in range(60)]  # 1.2 s @ 50 Hz
+
+    # Healthy: crosses 450 at 60 ms and stays -> both metrics agree
+    rpm_ok = [0.0, 0.0, 220.0] + [750.0] * 57
+    ok = mh.analyze_startup_attempt(t_s, rpm_ok, [r * 6.0 for r in rpm_ok], cmd_us=1070)
+    assert ok["first_valid_ms"] == 60.0 and ok["startup_ms"] == 60.0
+
+    # Early false start: touches 800 RPM at 40 ms, falls back to 100 RPM, locks for good at 500 ms
+    rpm_late = [0.0, 0.0, 800.0] + [100.0] * 22 + [900.0] * 35
+    late = mh.analyze_startup_attempt(t_s, rpm_late, [r * 6.0 for r in rpm_late], cmd_us=1070)
+    assert late["first_valid_ms"] == 40.0       # the old metric looks fast...
+    assert late["startup_ms"] == 500.0          # ...startup_ms shows when it really became stable
+
+    # Never stable: last sample below threshold -> None (not 0, not first_valid)
+    rpm_dead = [0.0, 0.0, 900.0] + [900.0] * 40 + [100.0] * 17
+    dead = mh.analyze_startup_attempt(t_s, rpm_dead, [r * 6.0 for r in rpm_dead], cmd_us=1070)
+    assert dead["first_valid_ms"] == 40.0 and dead["startup_ms"] is None
+
+    # Never spun / no samples carry the key too (None)
+    assert mh.analyze_startup_attempt([], [], [], cmd_us=1070)["startup_ms"] is None
+    flat = [0.0] * 60
+    assert mh.analyze_startup_attempt(t_s, flat, flat, cmd_us=1070)["startup_ms"] is None
+    assert mh.stable_startup_ms([], []) is None
+
+
+def test_summarize_startup_runs_reports_worst_attempt_not_mean() -> None:
+    # Real first_valid_ms of 2026-11-30 post_clean baseline, M2 FR: one 730 ms start among ~190 ms ones.
+    m2 = [{"startup_ms": v} for v in (730.14, 197.48, 162.73, 217.61, 164.78)]
+    s2 = mh.summarize_startup_runs(m2)
+    assert s2["startup_ms"] == 730.1 and s2["startup_unstable_attempts"] == 0 and s2["startup_attempts_n"] == 5
+    assert mh.format_startup_cell(s2) == "730"      # mean (~294 ms) would have hidden this
+
+    # Same baseline, M3 RL: one attempt never stabilised -> worst stable value + '!' marker
+    m3 = [{"startup_ms": v} for v in (1059.87, 1159.86, 1134.94, 1129.74, None)]
+    s3 = mh.summarize_startup_runs(m3)
+    assert s3["startup_ms"] == 1159.9 and s3["startup_unstable_attempts"] == 1
+    assert mh.format_startup_cell(s3) == "1160!"
+
+    # No attempt stabilised -> 'never' (visible, not n/a); T1 not run / old summary -> n/a
+    s_never = mh.summarize_startup_runs([{"startup_ms": None}] * 5)
+    assert s_never["startup_ms"] is None and s_never["startup_unstable_attempts"] == 5
+    assert mh.format_startup_cell(s_never) == "never"
+    s_none = mh.summarize_startup_runs([])
+    assert s_none["startup_attempts_n"] == 0 and mh.format_startup_cell(s_none) == "n/a"
+    assert mh.format_startup_cell({"startup_mean_ms": 60.0}) == "n/a"   # old baseline-style dict
+
+
+def test_console_report_has_startup_ms_column(capsys) -> None:
+    def md(label: str, runs: list[dict]) -> dict:
+        return {
+            "label": label, "failed_starts": 0, "startup_mean_ms": 190.0, "lock_up_us": 1090,
+            "dropout_down_us": 1070, "hysteresis_us": 20, "rpm_per_us_slope": 70.0,
+            "rpm_per_amp_1200": 22000.0, "coastdown_ms": 220.0, "dev_vs_others_median_pct": 0.5,
+            **mh.summarize_startup_runs(runs),
+        }
+
+    summary = {
+        "fc_config": {"motor_idle": 900, "idle_pwm_us": 1090, "motor_poles": 12, "dshot_bidir": True},
+        "usb_polling": {"paired_hz": 50.0, "coast_hz": 98.0},
+        "coastdown_valid": True,
+        "coastdown_note": "OK",
+        "per_motor": {
+            "2": md("M2 FR", [{"startup_ms": v} for v in (730.14, 197.48, 162.73, 217.61, 164.78)]),
+            "3": md("M3 RL", [{"startup_ms": v} for v in (300.0, 310.0, None, 305.0, 295.0)]),
+        },
+        "all_together": {},
+    }
+    mh.print_console_report(summary)
+    out = capsys.readouterr().out
+    assert "startup_ms" in out and "1stRPM ms" in out
+    row_m2 = next(line for line in out.splitlines() if line.startswith("M2 FR"))
+    row_m3 = next(line for line in out.splitlines() if line.startswith("M3 RL"))
+    assert " 730 " in row_m2 and "!" not in row_m2
+    assert " 310! " in row_m3
+    assert "M3 RL: 1/5" in out and "M2 FR:" not in out.split("startup_ms: спроби")[-1]

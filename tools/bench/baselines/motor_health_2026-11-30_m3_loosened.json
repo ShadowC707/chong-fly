@@ -1,0 +1,2428 @@
+{
+  "timestamp": "2026-11-30_144911",
+  "props_mode": false,
+  "quick_mode": true,
+  "ceiling_us": 1300,
+  "fc_config": {
+    "motor_idle": 700,
+    "idle_pwm_us": 1070,
+    "motor_poles": 12,
+    "dshot_bidir": true,
+    "motor_count": 4,
+    "motor_pwm_protocol": 6,
+    "min_command": 1000,
+    "max_throttle": 2000
+  },
+  "battery_start_v": 11.95,
+  "cells": 3,
+  "usb_polling": {
+    "paired_samples": 6347,
+    "paired_hz": 43.42,
+    "coast_samples": 224,
+    "coast_hz": 78.24
+  },
+  "coastdown_valid": true,
+  "coastdown_note": "OK",
+  "per_motor": {
+    "3": {
+      "motor": 3,
+      "label": "M3 RL",
+      "startup_attempts": [
+        {
+          "first_valid_ms": 175.01,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 1
+        },
+        {
+          "first_valid_ms": 180.11,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 4
+        },
+        {
+          "first_valid_ms": 250.09,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 3
+        },
+        {
+          "first_valid_ms": 162.6,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 1
+        },
+        {
+          "first_valid_ms": 189.96,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 4
+        }
+      ],
+      "failed_starts": 5,
+      "startup_mean_ms": 191.6,
+      "lock_up_us": 1090,
+      "dropout_down_us": 1200,
+      "min_hold_down_us": null,
+      "hysteresis_us": null,
+      "rpm_per_us_slope": 60.933,
+      "rpm_per_amp_1200": 17622.2,
+      "coastdown_ms": 80.21,
+      "coastdown_start_rpm": 6317.0,
+      "coastdown_curve": [
+        [
+          0.02,
+          6317.0
+        ],
+        [
+          0.03,
+          5133.0
+        ],
+        [
+          0.04,
+          4350.0
+        ],
+        [
+          0.06,
+          3050.0
+        ],
+        [
+          0.0726,
+          2517.0
+        ],
+        [
+          0.095,
+          1733.0
+        ],
+        [
+          0.1025,
+          1400.0
+        ],
+        [
+          0.1127,
+          1117.0
+        ],
+        [
+          0.1225,
+          900.0
+        ],
+        [
+          0.1449,
+          500.0
+        ],
+        [
+          0.1552,
+          567.0
+        ],
+        [
+          0.1726,
+          667.0
+        ],
+        [
+          0.185,
+          850.0
+        ],
+        [
+          0.1974,
+          850.0
+        ],
+        [
+          0.21,
+          0.0
+        ],
+        [
+          0.2325,
+          0.0
+        ],
+        [
+          0.2525,
+          0.0
+        ],
+        [
+          0.2925,
+          0.0
+        ],
+        [
+          0.3125,
+          0.0
+        ],
+        [
+          0.3325,
+          0.0
+        ],
+        [
+          0.3525,
+          0.0
+        ],
+        [
+          0.3751,
+          0.0
+        ],
+        [
+          0.385,
+          0.0
+        ],
+        [
+          0.395,
+          0.0
+        ],
+        [
+          0.405,
+          0.0
+        ],
+        [
+          0.415,
+          0.0
+        ],
+        [
+          0.435,
+          0.0
+        ],
+        [
+          0.4451,
+          0.0
+        ],
+        [
+          0.4551,
+          0.0
+        ],
+        [
+          0.4676,
+          0.0
+        ],
+        [
+          0.4776,
+          0.0
+        ],
+        [
+          0.4876,
+          0.0
+        ],
+        [
+          0.4975,
+          0.0
+        ],
+        [
+          0.5077,
+          0.0
+        ],
+        [
+          0.5276,
+          0.0
+        ],
+        [
+          0.5375,
+          0.0
+        ],
+        [
+          0.5475,
+          0.0
+        ],
+        [
+          0.5576,
+          0.0
+        ],
+        [
+          0.5701,
+          0.0
+        ],
+        [
+          0.58,
+          0.0
+        ],
+        [
+          0.6026,
+          0.0
+        ],
+        [
+          0.6101,
+          0.0
+        ],
+        [
+          0.62,
+          0.0
+        ],
+        [
+          0.63,
+          0.0
+        ],
+        [
+          0.6427,
+          0.0
+        ],
+        [
+          0.6525,
+          0.0
+        ],
+        [
+          0.6627,
+          0.0
+        ],
+        [
+          0.675,
+          0.0
+        ],
+        [
+          0.6951,
+          0.0
+        ],
+        [
+          0.7151,
+          0.0
+        ],
+        [
+          0.7251,
+          0.0
+        ],
+        [
+          0.7376,
+          0.0
+        ],
+        [
+          0.7475,
+          0.0
+        ],
+        [
+          0.7601,
+          0.0
+        ],
+        [
+          0.7801,
+          0.0
+        ],
+        [
+          0.7925,
+          0.0
+        ],
+        [
+          0.805,
+          0.0
+        ],
+        [
+          0.8151,
+          0.0
+        ],
+        [
+          0.825,
+          0.0
+        ],
+        [
+          0.8376,
+          0.0
+        ],
+        [
+          0.8476,
+          0.0
+        ],
+        [
+          0.8575,
+          0.0
+        ],
+        [
+          0.8676,
+          0.0
+        ],
+        [
+          0.8776,
+          0.0
+        ],
+        [
+          0.8901,
+          0.0
+        ],
+        [
+          0.9002,
+          0.0
+        ],
+        [
+          0.9126,
+          0.0
+        ],
+        [
+          0.9325,
+          0.0
+        ],
+        [
+          0.9425,
+          0.0
+        ],
+        [
+          0.9526,
+          0.0
+        ],
+        [
+          0.9625,
+          0.0
+        ],
+        [
+          0.9726,
+          0.0
+        ],
+        [
+          0.9825,
+          0.0
+        ],
+        [
+          1.0025,
+          0.0
+        ],
+        [
+          1.015,
+          0.0
+        ],
+        [
+          1.035,
+          0.0
+        ],
+        [
+          1.0451,
+          0.0
+        ],
+        [
+          1.0602,
+          0.0
+        ],
+        [
+          1.0801,
+          0.0
+        ],
+        [
+          1.09,
+          0.0
+        ],
+        [
+          1.1026,
+          0.0
+        ],
+        [
+          1.1226,
+          0.0
+        ],
+        [
+          1.135,
+          0.0
+        ],
+        [
+          1.145,
+          0.0
+        ],
+        [
+          1.155,
+          0.0
+        ],
+        [
+          1.165,
+          0.0
+        ],
+        [
+          1.175,
+          0.0
+        ],
+        [
+          1.195,
+          0.0
+        ],
+        [
+          1.2051,
+          0.0
+        ],
+        [
+          1.2177,
+          0.0
+        ],
+        [
+          1.2277,
+          0.0
+        ],
+        [
+          1.2377,
+          0.0
+        ],
+        [
+          1.2477,
+          0.0
+        ],
+        [
+          1.2577,
+          0.0
+        ],
+        [
+          1.2678,
+          0.0
+        ],
+        [
+          1.29,
+          0.0
+        ],
+        [
+          1.3,
+          0.0
+        ],
+        [
+          1.3101,
+          0.0
+        ],
+        [
+          1.32,
+          0.0
+        ],
+        [
+          1.3301,
+          0.0
+        ],
+        [
+          1.3427,
+          0.0
+        ],
+        [
+          1.3626,
+          0.0
+        ],
+        [
+          1.3727,
+          0.0
+        ],
+        [
+          1.3826,
+          0.0
+        ],
+        [
+          1.3927,
+          0.0
+        ],
+        [
+          1.4027,
+          0.0
+        ],
+        [
+          1.4125,
+          0.0
+        ],
+        [
+          1.4252,
+          0.0
+        ],
+        [
+          1.4352,
+          0.0
+        ],
+        [
+          1.45,
+          0.0
+        ],
+        [
+          1.4678,
+          0.0
+        ],
+        [
+          1.4776,
+          0.0
+        ],
+        [
+          1.4977,
+          0.0
+        ],
+        [
+          1.5075,
+          0.0
+        ]
+      ],
+      "dev_vs_others_median_pct": -1.92,
+      "steps_up": [
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1040,
+          "samples": 73,
+          "erpm_avg": 5810.0,
+          "erpm_std": 4453.0,
+          "erpm_min": 1200,
+          "erpm_max": 17298,
+          "rpm_avg": 968.4,
+          "rpm_std": 742.2,
+          "rpm_min": 200,
+          "rpm_max": 2883,
+          "dropouts": 8,
+          "amps_avg_a": 0.423,
+          "amps_max_a": 0.67,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.94,
+          "vbat_min_v": 11.92,
+          "vbat_sag_v": 0.02
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1050,
+          "samples": 73,
+          "erpm_avg": 5454.0,
+          "erpm_std": 4875.0,
+          "erpm_min": 1200,
+          "erpm_max": 18402,
+          "rpm_avg": 909.0,
+          "rpm_std": 812.4,
+          "rpm_min": 200,
+          "rpm_max": 3067,
+          "dropouts": 8,
+          "amps_avg_a": 0.388,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.93,
+          "vbat_min_v": 11.93,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1060,
+          "samples": 75,
+          "erpm_avg": 7885.0,
+          "erpm_std": 4908.0,
+          "erpm_min": 1200,
+          "erpm_max": 17502,
+          "rpm_avg": 1314.2,
+          "rpm_std": 818.0,
+          "rpm_min": 200,
+          "rpm_max": 2917,
+          "dropouts": 8,
+          "amps_avg_a": 0.407,
+          "amps_max_a": 0.53,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.94,
+          "vbat_min_v": 11.93,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1070,
+          "samples": 73,
+          "erpm_avg": 10199.0,
+          "erpm_std": 724.0,
+          "erpm_min": 8202,
+          "erpm_max": 11202,
+          "rpm_avg": 1699.8,
+          "rpm_std": 120.6,
+          "rpm_min": 1367,
+          "rpm_max": 1867,
+          "dropouts": 0,
+          "amps_avg_a": 0.371,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.93,
+          "vbat_min_v": 11.93,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1080,
+          "samples": 84,
+          "erpm_avg": 3620.0,
+          "erpm_std": 87.0,
+          "erpm_min": 3402,
+          "erpm_max": 3798,
+          "rpm_avg": 603.4,
+          "rpm_std": 14.4,
+          "rpm_min": 567,
+          "rpm_max": 633,
+          "dropouts": 1,
+          "amps_avg_a": 0.355,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.94,
+          "vbat_min_v": 11.93,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1090,
+          "samples": 73,
+          "erpm_avg": 6718.0,
+          "erpm_std": 94.0,
+          "erpm_min": 6498,
+          "erpm_max": 6900,
+          "rpm_avg": 1119.6,
+          "rpm_std": 15.6,
+          "rpm_min": 1083,
+          "rpm_max": 1150,
+          "dropouts": 0,
+          "amps_avg_a": 0.365,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.94,
+          "vbat_min_v": 11.93,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1100,
+          "samples": 71,
+          "erpm_avg": 11014.0,
+          "erpm_std": 86.0,
+          "erpm_min": 10800,
+          "erpm_max": 11202,
+          "rpm_avg": 1835.6,
+          "rpm_std": 14.3,
+          "rpm_min": 1800,
+          "rpm_max": 1867,
+          "dropouts": 0,
+          "amps_avg_a": 0.38,
+          "amps_max_a": 0.53,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.93,
+          "vbat_min_v": 11.93,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1110,
+          "samples": 83,
+          "erpm_avg": 15569.0,
+          "erpm_std": 168.0,
+          "erpm_min": 14898,
+          "erpm_max": 15900,
+          "rpm_avg": 2594.8,
+          "rpm_std": 28.0,
+          "rpm_min": 2483,
+          "rpm_max": 2650,
+          "dropouts": 0,
+          "amps_avg_a": 0.357,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.93,
+          "vbat_min_v": 11.93,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1120,
+          "samples": 79,
+          "erpm_avg": 20003.0,
+          "erpm_std": 239.0,
+          "erpm_min": 18798,
+          "erpm_max": 20400,
+          "rpm_avg": 3333.8,
+          "rpm_std": 39.8,
+          "rpm_min": 3133,
+          "rpm_max": 3400,
+          "dropouts": 0,
+          "amps_avg_a": 0.379,
+          "amps_max_a": 0.53,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.93,
+          "vbat_min_v": 11.92,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1150,
+          "samples": 78,
+          "erpm_avg": 32552.0,
+          "erpm_std": 377.0,
+          "erpm_min": 31002,
+          "erpm_max": 33300,
+          "rpm_avg": 5425.4,
+          "rpm_std": 62.9,
+          "rpm_min": 5167,
+          "rpm_max": 5550,
+          "dropouts": 0,
+          "amps_avg_a": 0.433,
+          "amps_max_a": 0.6,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.93,
+          "vbat_min_v": 11.92,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1200,
+          "samples": 83,
+          "erpm_avg": 51809.0,
+          "erpm_std": 684.0,
+          "erpm_min": 47298,
+          "erpm_max": 52398,
+          "rpm_avg": 8634.9,
+          "rpm_std": 114.0,
+          "rpm_min": 7883,
+          "rpm_max": 8733,
+          "dropouts": 0,
+          "amps_avg_a": 0.49,
+          "amps_max_a": 0.53,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.92,
+          "vbat_min_v": 11.92,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1300,
+          "samples": 81,
+          "erpm_avg": 83203.0,
+          "erpm_std": 533.0,
+          "erpm_min": 82002,
+          "erpm_max": 84300,
+          "rpm_avg": 13867.1,
+          "rpm_std": 88.8,
+          "rpm_min": 13667,
+          "rpm_max": 14050,
+          "dropouts": 0,
+          "amps_avg_a": 0.655,
+          "amps_max_a": 0.78,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.93,
+          "vbat_min_v": 11.91,
+          "vbat_sag_v": 0.02
+        }
+      ],
+      "steps_down": [
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1200,
+          "samples": 72,
+          "erpm_avg": 45871.0,
+          "erpm_std": 15037.0,
+          "erpm_min": 1902,
+          "erpm_max": 52602,
+          "rpm_avg": 7645.2,
+          "rpm_std": 2506.2,
+          "rpm_min": 317,
+          "rpm_max": 8767,
+          "dropouts": 1,
+          "amps_avg_a": 0.662,
+          "amps_max_a": 1.35,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.02
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1190,
+          "samples": 78,
+          "erpm_avg": 48998.0,
+          "erpm_std": 330.0,
+          "erpm_min": 48102,
+          "erpm_max": 49698,
+          "rpm_avg": 8166.4,
+          "rpm_std": 55.1,
+          "rpm_min": 8017,
+          "rpm_max": 8283,
+          "dropouts": 0,
+          "amps_avg_a": 0.496,
+          "amps_max_a": 0.64,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.9,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1180,
+          "samples": 81,
+          "erpm_avg": 44526.0,
+          "erpm_std": 369.0,
+          "erpm_min": 43698,
+          "erpm_max": 45300,
+          "rpm_avg": 7421.0,
+          "rpm_std": 61.5,
+          "rpm_min": 7283,
+          "rpm_max": 7550,
+          "dropouts": 0,
+          "amps_avg_a": 0.461,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.91,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1170,
+          "samples": 80,
+          "erpm_avg": 40351.0,
+          "erpm_std": 260.0,
+          "erpm_min": 39798,
+          "erpm_max": 40902,
+          "rpm_avg": 6725.2,
+          "rpm_std": 43.4,
+          "rpm_min": 6633,
+          "rpm_max": 6817,
+          "dropouts": 0,
+          "amps_avg_a": 0.482,
+          "amps_max_a": 0.64,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.92,
+          "vbat_min_v": 11.91,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1160,
+          "samples": 78,
+          "erpm_avg": 36107.0,
+          "erpm_std": 438.0,
+          "erpm_min": 34800,
+          "erpm_max": 36900,
+          "rpm_avg": 6017.8,
+          "rpm_std": 73.0,
+          "rpm_min": 5800,
+          "rpm_max": 6150,
+          "dropouts": 0,
+          "amps_avg_a": 0.453,
+          "amps_max_a": 0.6,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.92,
+          "vbat_min_v": 11.91,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1150,
+          "samples": 82,
+          "erpm_avg": 32616.0,
+          "erpm_std": 629.0,
+          "erpm_min": 31698,
+          "erpm_max": 34200,
+          "rpm_avg": 5436.0,
+          "rpm_std": 104.9,
+          "rpm_min": 5283,
+          "rpm_max": 5700,
+          "dropouts": 0,
+          "amps_avg_a": 0.406,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.92,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1140,
+          "samples": 78,
+          "erpm_avg": 29536.0,
+          "erpm_std": 241.0,
+          "erpm_min": 29100,
+          "erpm_max": 30102,
+          "rpm_avg": 4922.6,
+          "rpm_std": 40.1,
+          "rpm_min": 4850,
+          "rpm_max": 5017,
+          "dropouts": 0,
+          "amps_avg_a": 0.417,
+          "amps_max_a": 0.57,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.92,
+          "vbat_min_v": 11.9,
+          "vbat_sag_v": 0.02
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1130,
+          "samples": 78,
+          "erpm_avg": 24859.0,
+          "erpm_std": 365.0,
+          "erpm_min": 24000,
+          "erpm_max": 25902,
+          "rpm_avg": 4143.2,
+          "rpm_std": 60.9,
+          "rpm_min": 4000,
+          "rpm_max": 4317,
+          "dropouts": 0,
+          "amps_avg_a": 0.382,
+          "amps_max_a": 0.57,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.9,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1120,
+          "samples": 84,
+          "erpm_avg": 20217.0,
+          "erpm_std": 176.0,
+          "erpm_min": 19800,
+          "erpm_max": 20700,
+          "rpm_avg": 3369.4,
+          "rpm_std": 29.3,
+          "rpm_min": 3300,
+          "rpm_max": 3450,
+          "dropouts": 0,
+          "amps_avg_a": 0.359,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.9,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1110,
+          "samples": 79,
+          "erpm_avg": 15851.0,
+          "erpm_std": 254.0,
+          "erpm_min": 15300,
+          "erpm_max": 17100,
+          "rpm_avg": 2641.8,
+          "rpm_std": 42.3,
+          "rpm_min": 2550,
+          "rpm_max": 2850,
+          "dropouts": 0,
+          "amps_avg_a": 0.385,
+          "amps_max_a": 0.53,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1100,
+          "samples": 82,
+          "erpm_avg": 11199.0,
+          "erpm_std": 184.0,
+          "erpm_min": 10800,
+          "erpm_max": 12000,
+          "rpm_avg": 1866.5,
+          "rpm_std": 30.6,
+          "rpm_min": 1800,
+          "rpm_max": 2000,
+          "dropouts": 0,
+          "amps_avg_a": 0.361,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.9,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1090,
+          "samples": 81,
+          "erpm_avg": 6710.0,
+          "erpm_std": 136.0,
+          "erpm_min": 6498,
+          "erpm_max": 7500,
+          "rpm_avg": 1118.4,
+          "rpm_std": 22.7,
+          "rpm_min": 1083,
+          "rpm_max": 1250,
+          "dropouts": 0,
+          "amps_avg_a": 0.359,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.91,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1080,
+          "samples": 72,
+          "erpm_avg": 3428.0,
+          "erpm_std": 118.0,
+          "erpm_min": 3198,
+          "erpm_max": 3600,
+          "rpm_avg": 571.3,
+          "rpm_std": 19.6,
+          "rpm_min": 533,
+          "rpm_max": 600,
+          "dropouts": 0,
+          "amps_avg_a": 0.373,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.92,
+          "vbat_min_v": 11.91,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1070,
+          "samples": 74,
+          "erpm_avg": 9013.0,
+          "erpm_std": 3409.0,
+          "erpm_min": 1200,
+          "erpm_max": 18498,
+          "rpm_avg": 1502.2,
+          "rpm_std": 568.2,
+          "rpm_min": 200,
+          "rpm_max": 3083,
+          "dropouts": 3,
+          "amps_avg_a": 0.363,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.91,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1060,
+          "samples": 80,
+          "erpm_avg": 5305.0,
+          "erpm_std": 4387.0,
+          "erpm_min": 1200,
+          "erpm_max": 17598,
+          "rpm_avg": 884.1,
+          "rpm_std": 731.1,
+          "rpm_min": 200,
+          "rpm_max": 2933,
+          "dropouts": 8,
+          "amps_avg_a": 0.462,
+          "amps_max_a": 0.64,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.9,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1050,
+          "samples": 70,
+          "erpm_avg": 5469.0,
+          "erpm_std": 4197.0,
+          "erpm_min": 1200,
+          "erpm_max": 17898,
+          "rpm_avg": 911.4,
+          "rpm_std": 699.4,
+          "rpm_min": 200,
+          "rpm_max": 2983,
+          "dropouts": 9,
+          "amps_avg_a": 0.434,
+          "amps_max_a": 0.57,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.91,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.02
+        },
+        {
+          "motor": 3,
+          "label": "M3 RL",
+          "cmd_us": 1040,
+          "samples": 74,
+          "erpm_avg": 4509.0,
+          "erpm_std": 4388.0,
+          "erpm_min": 1200,
+          "erpm_max": 16800,
+          "rpm_avg": 751.6,
+          "rpm_std": 731.3,
+          "rpm_min": 200,
+          "rpm_max": 2800,
+          "dropouts": 6,
+          "amps_avg_a": 0.441,
+          "amps_max_a": 0.64,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.0
+        }
+      ]
+    },
+    "2": {
+      "motor": 2,
+      "label": "M2 FR",
+      "startup_attempts": [
+        {
+          "first_valid_ms": 194.92,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 3
+        },
+        {
+          "first_valid_ms": 194.99,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 3
+        },
+        {
+          "first_valid_ms": 162.52,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 4
+        },
+        {
+          "first_valid_ms": 167.61,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 3
+        },
+        {
+          "first_valid_ms": 175.05,
+          "failed": true,
+          "reason": "stutter_on_idle",
+          "dropouts": 4
+        }
+      ],
+      "failed_starts": 5,
+      "startup_mean_ms": 179.0,
+      "lock_up_us": 1090,
+      "dropout_down_us": 1070,
+      "min_hold_down_us": 1080,
+      "hysteresis_us": 10,
+      "rpm_per_us_slope": 59.82,
+      "rpm_per_amp_1200": 20962.1,
+      "coastdown_ms": 93.23,
+      "coastdown_start_rpm": 6650.0,
+      "coastdown_curve": [
+        [
+          0.02,
+          6650.0
+        ],
+        [
+          0.03,
+          5467.0
+        ],
+        [
+          0.04,
+          4600.0
+        ],
+        [
+          0.05,
+          3917.0
+        ],
+        [
+          0.0725,
+          2900.0
+        ],
+        [
+          0.0824,
+          2417.0
+        ],
+        [
+          0.0924,
+          2100.0
+        ],
+        [
+          0.1025,
+          1750.0
+        ],
+        [
+          0.1125,
+          1517.0
+        ],
+        [
+          0.1224,
+          1283.0
+        ],
+        [
+          0.1324,
+          1083.0
+        ],
+        [
+          0.1424,
+          867.0
+        ],
+        [
+          0.1524,
+          700.0
+        ],
+        [
+          0.1724,
+          567.0
+        ],
+        [
+          0.185,
+          567.0
+        ],
+        [
+          0.1951,
+          367.0
+        ],
+        [
+          0.205,
+          400.0
+        ],
+        [
+          0.215,
+          0.0
+        ],
+        [
+          0.225,
+          0.0
+        ],
+        [
+          0.2451,
+          0.0
+        ],
+        [
+          0.2551,
+          0.0
+        ],
+        [
+          0.275,
+          0.0
+        ],
+        [
+          0.2875,
+          0.0
+        ],
+        [
+          0.2975,
+          0.0
+        ],
+        [
+          0.3075,
+          0.0
+        ],
+        [
+          0.3175,
+          0.0
+        ],
+        [
+          0.3301,
+          0.0
+        ],
+        [
+          0.3501,
+          0.0
+        ],
+        [
+          0.3725,
+          0.0
+        ],
+        [
+          0.3925,
+          0.0
+        ],
+        [
+          0.4124,
+          0.0
+        ],
+        [
+          0.4326,
+          0.0
+        ],
+        [
+          0.4526,
+          0.0
+        ],
+        [
+          0.4726,
+          0.0
+        ],
+        [
+          0.4952,
+          0.0
+        ],
+        [
+          0.5152,
+          0.0
+        ],
+        [
+          0.5351,
+          0.0
+        ],
+        [
+          0.5451,
+          0.0
+        ],
+        [
+          0.555,
+          0.0
+        ],
+        [
+          0.5676,
+          0.0
+        ],
+        [
+          0.5752,
+          0.0
+        ],
+        [
+          0.5852,
+          0.0
+        ],
+        [
+          0.5976,
+          0.0
+        ],
+        [
+          0.6176,
+          0.0
+        ],
+        [
+          0.6276,
+          0.0
+        ],
+        [
+          0.6377,
+          0.0
+        ],
+        [
+          0.6476,
+          0.0
+        ],
+        [
+          0.6575,
+          0.0
+        ],
+        [
+          0.6726,
+          0.0
+        ],
+        [
+          0.6925,
+          0.0
+        ],
+        [
+          0.7025,
+          0.0
+        ],
+        [
+          0.7152,
+          0.0
+        ],
+        [
+          0.7252,
+          0.0
+        ],
+        [
+          0.7352,
+          0.0
+        ],
+        [
+          0.7452,
+          0.0
+        ],
+        [
+          0.7552,
+          0.0
+        ],
+        [
+          0.7652,
+          0.0
+        ],
+        [
+          0.7776,
+          0.0
+        ],
+        [
+          0.8076,
+          0.0
+        ],
+        [
+          0.8176,
+          0.0
+        ],
+        [
+          0.8276,
+          0.0
+        ],
+        [
+          0.8376,
+          0.0
+        ],
+        [
+          0.8476,
+          0.0
+        ],
+        [
+          0.8702,
+          0.0
+        ],
+        [
+          0.8802,
+          0.0
+        ],
+        [
+          0.8976,
+          0.0
+        ],
+        [
+          0.9177,
+          0.0
+        ],
+        [
+          0.9303,
+          0.0
+        ],
+        [
+          0.9402,
+          0.0
+        ],
+        [
+          0.9502,
+          0.0
+        ],
+        [
+          0.96,
+          0.0
+        ],
+        [
+          0.9726,
+          0.0
+        ],
+        [
+          0.9926,
+          0.0
+        ],
+        [
+          1.005,
+          0.0
+        ],
+        [
+          1.0225,
+          0.0
+        ],
+        [
+          1.0325,
+          0.0
+        ],
+        [
+          1.0551,
+          0.0
+        ],
+        [
+          1.0651,
+          0.0
+        ],
+        [
+          1.0752,
+          0.0
+        ],
+        [
+          1.0951,
+          0.0
+        ],
+        [
+          1.1052,
+          0.0
+        ],
+        [
+          1.1175,
+          0.0
+        ],
+        [
+          1.1275,
+          0.0
+        ],
+        [
+          1.1402,
+          0.0
+        ],
+        [
+          1.1501,
+          0.0
+        ],
+        [
+          1.1601,
+          0.0
+        ],
+        [
+          1.1726,
+          0.0
+        ],
+        [
+          1.1825,
+          0.0
+        ],
+        [
+          1.2025,
+          0.0
+        ],
+        [
+          1.215,
+          0.0
+        ],
+        [
+          1.2251,
+          0.0
+        ],
+        [
+          1.2375,
+          0.0
+        ],
+        [
+          1.2576,
+          0.0
+        ],
+        [
+          1.2675,
+          0.0
+        ],
+        [
+          1.2875,
+          0.0
+        ],
+        [
+          1.3125,
+          0.0
+        ],
+        [
+          1.3225,
+          0.0
+        ],
+        [
+          1.3324,
+          0.0
+        ],
+        [
+          1.3452,
+          0.0
+        ],
+        [
+          1.3551,
+          0.0
+        ],
+        [
+          1.365,
+          0.0
+        ],
+        [
+          1.3775,
+          0.0
+        ],
+        [
+          1.3974,
+          0.0
+        ],
+        [
+          1.4075,
+          0.0
+        ],
+        [
+          1.4202,
+          0.0
+        ],
+        [
+          1.4376,
+          0.0
+        ],
+        [
+          1.46,
+          0.0
+        ],
+        [
+          1.47,
+          0.0
+        ],
+        [
+          1.4925,
+          0.0
+        ],
+        [
+          1.5001,
+          0.0
+        ]
+      ],
+      "dev_vs_others_median_pct": 1.96,
+      "steps_up": [
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1040,
+          "samples": 73,
+          "erpm_avg": 5630.0,
+          "erpm_std": 4596.0,
+          "erpm_min": 1200,
+          "erpm_max": 17898,
+          "rpm_avg": 938.4,
+          "rpm_std": 765.9,
+          "rpm_min": 200,
+          "rpm_max": 2983,
+          "dropouts": 9,
+          "amps_avg_a": 0.385,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1050,
+          "samples": 73,
+          "erpm_avg": 5485.0,
+          "erpm_std": 4628.0,
+          "erpm_min": 1200,
+          "erpm_max": 17298,
+          "rpm_avg": 914.2,
+          "rpm_std": 771.3,
+          "rpm_min": 200,
+          "rpm_max": 2883,
+          "dropouts": 9,
+          "amps_avg_a": 0.38,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.02
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1060,
+          "samples": 70,
+          "erpm_avg": 5887.0,
+          "erpm_std": 4482.0,
+          "erpm_min": 1200,
+          "erpm_max": 18498,
+          "rpm_avg": 981.2,
+          "rpm_std": 747.1,
+          "rpm_min": 200,
+          "rpm_max": 3083,
+          "dropouts": 9,
+          "amps_avg_a": 0.38,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1070,
+          "samples": 72,
+          "erpm_avg": 5099.0,
+          "erpm_std": 4770.0,
+          "erpm_min": 1200,
+          "erpm_max": 18102,
+          "rpm_avg": 849.9,
+          "rpm_std": 795.0,
+          "rpm_min": 200,
+          "rpm_max": 3017,
+          "dropouts": 5,
+          "amps_avg_a": 0.392,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1080,
+          "samples": 76,
+          "erpm_avg": 4359.0,
+          "erpm_std": 158.0,
+          "erpm_min": 4098,
+          "erpm_max": 5100,
+          "rpm_avg": 726.4,
+          "rpm_std": 26.4,
+          "rpm_min": 683,
+          "rpm_max": 850,
+          "dropouts": 1,
+          "amps_avg_a": 0.354,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1090,
+          "samples": 71,
+          "erpm_avg": 8765.0,
+          "erpm_std": 171.0,
+          "erpm_min": 8400,
+          "erpm_max": 8898,
+          "rpm_avg": 1460.8,
+          "rpm_std": 28.5,
+          "rpm_min": 1400,
+          "rpm_max": 1483,
+          "dropouts": 0,
+          "amps_avg_a": 0.356,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1100,
+          "samples": 80,
+          "erpm_avg": 13146.0,
+          "erpm_std": 270.0,
+          "erpm_min": 11898,
+          "erpm_max": 13398,
+          "rpm_avg": 2191.1,
+          "rpm_std": 45.0,
+          "rpm_min": 1983,
+          "rpm_max": 2233,
+          "dropouts": 0,
+          "amps_avg_a": 0.364,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.9,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1110,
+          "samples": 83,
+          "erpm_avg": 17561.0,
+          "erpm_std": 273.0,
+          "erpm_min": 16800,
+          "erpm_max": 18000,
+          "rpm_avg": 2926.8,
+          "rpm_std": 45.5,
+          "rpm_min": 2800,
+          "rpm_max": 3000,
+          "dropouts": 0,
+          "amps_avg_a": 0.355,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1120,
+          "samples": 80,
+          "erpm_avg": 21993.0,
+          "erpm_std": 271.0,
+          "erpm_min": 21402,
+          "erpm_max": 22500,
+          "rpm_avg": 3665.4,
+          "rpm_std": 45.1,
+          "rpm_min": 3567,
+          "rpm_max": 3750,
+          "dropouts": 0,
+          "amps_avg_a": 0.362,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1150,
+          "samples": 80,
+          "erpm_avg": 34170.0,
+          "erpm_std": 473.0,
+          "erpm_min": 32502,
+          "erpm_max": 35100,
+          "rpm_avg": 5695.0,
+          "rpm_std": 78.9,
+          "rpm_min": 5417,
+          "rpm_max": 5850,
+          "dropouts": 0,
+          "amps_avg_a": 0.384,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1200,
+          "samples": 81,
+          "erpm_avg": 52825.0,
+          "erpm_std": 446.0,
+          "erpm_min": 51402,
+          "erpm_max": 53598,
+          "rpm_avg": 8804.1,
+          "rpm_std": 74.4,
+          "rpm_min": 8567,
+          "rpm_max": 8933,
+          "dropouts": 0,
+          "amps_avg_a": 0.42,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1300,
+          "samples": 78,
+          "erpm_avg": 84051.0,
+          "erpm_std": 436.0,
+          "erpm_min": 83298,
+          "erpm_max": 85002,
+          "rpm_avg": 14008.5,
+          "rpm_std": 72.6,
+          "rpm_min": 13883,
+          "rpm_max": 14167,
+          "dropouts": 0,
+          "amps_avg_a": 0.522,
+          "amps_max_a": 0.64,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.87,
+          "vbat_sag_v": 0.01
+        }
+      ],
+      "steps_down": [
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1200,
+          "samples": 70,
+          "erpm_avg": 52729.0,
+          "erpm_std": 634.0,
+          "erpm_min": 49302,
+          "erpm_max": 53598,
+          "rpm_avg": 8788.1,
+          "rpm_std": 105.6,
+          "rpm_min": 8217,
+          "rpm_max": 8933,
+          "dropouts": 0,
+          "amps_avg_a": 0.459,
+          "amps_max_a": 0.6,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1190,
+          "samples": 80,
+          "erpm_avg": 49543.0,
+          "erpm_std": 329.0,
+          "erpm_min": 48900,
+          "erpm_max": 50298,
+          "rpm_avg": 8257.1,
+          "rpm_std": 54.8,
+          "rpm_min": 8150,
+          "rpm_max": 8383,
+          "dropouts": 0,
+          "amps_avg_a": 0.436,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1180,
+          "samples": 82,
+          "erpm_avg": 45818.0,
+          "erpm_std": 306.0,
+          "erpm_min": 45198,
+          "erpm_max": 46602,
+          "rpm_avg": 7636.3,
+          "rpm_std": 51.1,
+          "rpm_min": 7533,
+          "rpm_max": 7767,
+          "dropouts": 0,
+          "amps_avg_a": 0.397,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1170,
+          "samples": 80,
+          "erpm_avg": 41997.0,
+          "erpm_std": 297.0,
+          "erpm_min": 41202,
+          "erpm_max": 42600,
+          "rpm_avg": 6999.4,
+          "rpm_std": 49.5,
+          "rpm_min": 6867,
+          "rpm_max": 7100,
+          "dropouts": 0,
+          "amps_avg_a": 0.414,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1160,
+          "samples": 78,
+          "erpm_avg": 37929.0,
+          "erpm_std": 478.0,
+          "erpm_min": 36702,
+          "erpm_max": 39198,
+          "rpm_avg": 6321.5,
+          "rpm_std": 79.6,
+          "rpm_min": 6117,
+          "rpm_max": 6533,
+          "dropouts": 0,
+          "amps_avg_a": 0.398,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1150,
+          "samples": 82,
+          "erpm_avg": 34193.0,
+          "erpm_std": 379.0,
+          "erpm_min": 33300,
+          "erpm_max": 34902,
+          "rpm_avg": 5698.9,
+          "rpm_std": 63.1,
+          "rpm_min": 5550,
+          "rpm_max": 5817,
+          "dropouts": 0,
+          "amps_avg_a": 0.36,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1140,
+          "samples": 81,
+          "erpm_avg": 30091.0,
+          "erpm_std": 336.0,
+          "erpm_min": 29400,
+          "erpm_max": 30702,
+          "rpm_avg": 5015.2,
+          "rpm_std": 56.1,
+          "rpm_min": 4900,
+          "rpm_max": 5117,
+          "dropouts": 0,
+          "amps_avg_a": 0.378,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1130,
+          "samples": 82,
+          "erpm_avg": 26126.0,
+          "erpm_std": 326.0,
+          "erpm_min": 25200,
+          "erpm_max": 26898,
+          "rpm_avg": 4354.4,
+          "rpm_std": 54.4,
+          "rpm_min": 4200,
+          "rpm_max": 4483,
+          "dropouts": 0,
+          "amps_avg_a": 0.362,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1120,
+          "samples": 84,
+          "erpm_avg": 22020.0,
+          "erpm_std": 250.0,
+          "erpm_min": 21498,
+          "erpm_max": 22500,
+          "rpm_avg": 3670.1,
+          "rpm_std": 41.7,
+          "rpm_min": 3583,
+          "rpm_max": 3750,
+          "dropouts": 0,
+          "amps_avg_a": 0.357,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1110,
+          "samples": 80,
+          "erpm_avg": 17624.0,
+          "erpm_std": 267.0,
+          "erpm_min": 17202,
+          "erpm_max": 18402,
+          "rpm_avg": 2937.3,
+          "rpm_std": 44.5,
+          "rpm_min": 2867,
+          "rpm_max": 3067,
+          "dropouts": 0,
+          "amps_avg_a": 0.366,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1100,
+          "samples": 82,
+          "erpm_avg": 13172.0,
+          "erpm_std": 205.0,
+          "erpm_min": 12798,
+          "erpm_max": 13698,
+          "rpm_avg": 2195.3,
+          "rpm_std": 34.1,
+          "rpm_min": 2133,
+          "rpm_max": 2283,
+          "dropouts": 0,
+          "amps_avg_a": 0.356,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.89,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1090,
+          "samples": 80,
+          "erpm_avg": 8800.0,
+          "erpm_std": 212.0,
+          "erpm_min": 8400,
+          "erpm_max": 9900,
+          "rpm_avg": 1466.7,
+          "rpm_std": 35.4,
+          "rpm_min": 1400,
+          "rpm_max": 1650,
+          "dropouts": 0,
+          "amps_avg_a": 0.358,
+          "amps_max_a": 0.46,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1080,
+          "samples": 71,
+          "erpm_avg": 4341.0,
+          "erpm_std": 113.0,
+          "erpm_min": 4098,
+          "erpm_max": 4500,
+          "rpm_avg": 723.5,
+          "rpm_std": 18.8,
+          "rpm_min": 683,
+          "rpm_max": 750,
+          "dropouts": 0,
+          "amps_avg_a": 0.36,
+          "amps_max_a": 0.42,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1070,
+          "samples": 77,
+          "erpm_avg": 5371.0,
+          "erpm_std": 4734.0,
+          "erpm_min": 1200,
+          "erpm_max": 18300,
+          "rpm_avg": 895.2,
+          "rpm_std": 789.0,
+          "rpm_min": 200,
+          "rpm_max": 3050,
+          "dropouts": 6,
+          "amps_avg_a": 0.382,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.89,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1060,
+          "samples": 70,
+          "erpm_avg": 5900.0,
+          "erpm_std": 4782.0,
+          "erpm_min": 1200,
+          "erpm_max": 18702,
+          "rpm_avg": 983.3,
+          "rpm_std": 797.1,
+          "rpm_min": 200,
+          "rpm_max": 3117,
+          "dropouts": 7,
+          "amps_avg_a": 0.374,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.88,
+          "vbat_sag_v": 0.0
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1050,
+          "samples": 69,
+          "erpm_avg": 5405.0,
+          "erpm_std": 4745.0,
+          "erpm_min": 1200,
+          "erpm_max": 18000,
+          "rpm_avg": 900.8,
+          "rpm_std": 790.8,
+          "rpm_min": 200,
+          "rpm_max": 3000,
+          "dropouts": 8,
+          "amps_avg_a": 0.387,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.88,
+          "vbat_min_v": 11.87,
+          "vbat_sag_v": 0.01
+        },
+        {
+          "motor": 2,
+          "label": "M2 FR",
+          "cmd_us": 1040,
+          "samples": 74,
+          "erpm_avg": 5453.0,
+          "erpm_std": 4933.0,
+          "erpm_min": 1200,
+          "erpm_max": 17898,
+          "rpm_avg": 908.8,
+          "rpm_std": 822.1,
+          "rpm_min": 200,
+          "rpm_max": 2983,
+          "dropouts": 8,
+          "amps_avg_a": 0.381,
+          "amps_max_a": 0.49,
+          "dshot_err_avg_pct": 0.0,
+          "dshot_err_max_pct": 0.0,
+          "vbat_start_v": 11.87,
+          "vbat_min_v": 11.87,
+          "vbat_sag_v": 0.0
+        }
+      ]
+    }
+  },
+  "all_together": {
+    "idle_1070": {
+      "3": {
+        "motor": 3,
+        "label": "M3 RL",
+        "cmd_us": 1070,
+        "samples": 406,
+        "erpm_avg": 9932.0,
+        "erpm_std": 1664.0,
+        "erpm_min": 1200,
+        "erpm_max": 16200,
+        "rpm_avg": 1655.4,
+        "rpm_std": 277.4,
+        "rpm_min": 200,
+        "rpm_max": 2700,
+        "dropouts": 3,
+        "amps_avg_a": 0.393,
+        "amps_max_a": 0.6,
+        "dshot_err_avg_pct": 0.0,
+        "dshot_err_max_pct": 0.0,
+        "vbat_start_v": 0.0,
+        "vbat_min_v": 11.86,
+        "vbat_sag_v": 0.0
+      },
+      "2": {
+        "motor": 2,
+        "label": "M2 FR",
+        "cmd_us": 1070,
+        "samples": 406,
+        "erpm_avg": 5140.0,
+        "erpm_std": 4730.0,
+        "erpm_min": 1200,
+        "erpm_max": 18198,
+        "rpm_avg": 856.7,
+        "rpm_std": 788.4,
+        "rpm_min": 200,
+        "rpm_max": 3033,
+        "dropouts": 29,
+        "amps_avg_a": 0.393,
+        "amps_max_a": 0.6,
+        "dshot_err_avg_pct": 0.0,
+        "dshot_err_max_pct": 0.0,
+        "vbat_start_v": 0.0,
+        "vbat_min_v": 11.86,
+        "vbat_sag_v": 0.0
+      }
+    },
+    "idle+10_1080": {
+      "3": {
+        "motor": 3,
+        "label": "M3 RL",
+        "cmd_us": 1080,
+        "samples": 414,
+        "erpm_avg": 3426.0,
+        "erpm_std": 123.0,
+        "erpm_min": 2298,
+        "erpm_max": 3702,
+        "rpm_avg": 571.1,
+        "rpm_std": 20.5,
+        "rpm_min": 383,
+        "rpm_max": 617,
+        "dropouts": 1,
+        "amps_avg_a": 0.362,
+        "amps_max_a": 0.53,
+        "dshot_err_avg_pct": 0.0,
+        "dshot_err_max_pct": 0.0,
+        "vbat_start_v": 11.92,
+        "vbat_min_v": 11.86,
+        "vbat_sag_v": 0.06
+      },
+      "2": {
+        "motor": 2,
+        "label": "M2 FR",
+        "cmd_us": 1080,
+        "samples": 407,
+        "erpm_avg": 4333.0,
+        "erpm_std": 260.0,
+        "erpm_min": 4002,
+        "erpm_max": 7698,
+        "rpm_avg": 722.1,
+        "rpm_std": 43.4,
+        "rpm_min": 667,
+        "rpm_max": 1283,
+        "dropouts": 1,
+        "amps_avg_a": 0.36,
+        "amps_max_a": 0.49,
+        "dshot_err_avg_pct": 0.0,
+        "dshot_err_max_pct": 0.0,
+        "vbat_start_v": 11.92,
+        "vbat_min_v": 11.86,
+        "vbat_sag_v": 0.06
+      }
+    }
+  },
+  "aborted_reason": "",
+  "baseline_path": "tools/bench/baselines/motor_health_2026-11-30_post_clean.json",
+  "baseline_comparison": [
+    {
+      "motor": 3,
+      "label": "M3 RL",
+      "ref_cmd_us": 1200,
+      "rpm_diff_pct": 8.42,
+      "amps_diff_pct": -0.81,
+      "lock_shift_us": -10,
+      "drop_shift_us": 0,
+      "coast_diff_pct": 50.97,
+      "flags": [
+        "RPM_DIFF +8.4% (@1200)"
+      ]
+    },
+    {
+      "motor": 2,
+      "label": "M2 FR",
+      "ref_cmd_us": 1200,
+      "rpm_diff_pct": -2.42,
+      "amps_diff_pct": 5.79,
+      "lock_shift_us": 10,
+      "drop_shift_us": 0,
+      "coast_diff_pct": 5.5,
+      "flags": []
+    }
+  ]
+}

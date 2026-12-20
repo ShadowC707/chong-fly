@@ -39,17 +39,34 @@ struct FlightHardwareConfig {
     uint32_t sta_connect_timeout_ms = 8000;
     uint16_t udp_rc_port = 4210;
     uint16_t udp_logger_port = 4211;  // Secondary port on laptop for flight_logger.py
+    // Wi-Fi TX power cap for esp_wifi_set_max_tx_power(), in 0.25 dBm units (IDF range [8, 84]; the value is rounded DOWN to a
+    // supported level, 34 -> 8.5 dBm). The default was 19.5-20 dBm. Why lower: the laptop sits metres away (RSSI -20..-30 dBm), the
+    // ESP's TX peak is the largest single item in its current budget per the datasheet (v2.2: 283-340 mA at 18-21 dBm; not
+    // measured on this board) and the ESP browned out / reset in flight (cause not proven). Only the ESP -> laptop direction changes (telemetry and the ACKs of the RC packets);
+    // laptop -> ESP is unaffected, but re-run the 5-min link test (tools/bench/plot_link.py) after changing it.
+    // No modem-sleep: the radio is never put to sleep (WiFi.setSleep(false) + esp_wifi_set_ps(WIFI_PS_NONE) in main.cpp).
+    int8_t wifi_tx_power_qdbm = 34;
 
     // Control loop & failsafe timing
     uint32_t control_period_ms = 20;  // 50 Hz deterministic control & CRSF loop
-    uint32_t udp_timeout_ms = 200;    // 200 ms Wi-Fi watchdog failsafe -> DISARM
+    // Two-stage RC failsafe. "Silence" = time since the last valid RC packet (UDP 0xCF54):
+    //   silence <= rc_hold_gap_ms                       -> normal flight
+    //   rc_hold_gap_ms < silence <= rc_disarm_gap_ms    -> STAGE1 "RC HOLD": roll/pitch/yaw centred (Betaflight
+    //                                                      ANGLE levels the craft), ARM kept; M3/M4 throttle slides
+    //                                                      down, M1/M2/M5 AltitudeHold holds the current height
+    //   silence > rc_disarm_gap_ms                      -> STAGE2: DISARM (LINK_LOSS_DISARM, no kill latch), then
+    //                                                      the CRSF burst + silence below
+    uint32_t rc_hold_gap_ms = 200;
+    uint32_t rc_disarm_gap_ms = 800;
+    float rc_hold_throttle_slide_us_per_s = 150.0f;  // STAGE1 throttle slide-down rate (floor = bf_motor_idle_pwm)
     uint8_t disarm_burst_frames = 5;  // 5 frames (100 ms) of DISARM before CRSF silence
 
     // Matched Betaflight configuration constants
-    float bf_motor_idle_pwm = 1070.0f;  // Matches Betaflight `motor_idle = 700` (7.0%)
+    float bf_motor_idle_pwm = 1090.0f;  // Matches Betaflight `motor_idle = 900` (9.0%)
     float bf_angle_limit_deg = 25.0f;   // Matches Betaflight `angle_limit = 25` (profile 2)
     float bf_max_yaw_rate_dps = 170.0f; // Matches Betaflight `yaw_rc_rate=17, yaw_srate=17` (rateprofile 0)
     uint16_t bf_aux2_angle_pwm = 1900;  // Pure BOXANGLE (900..2100), outside BOXHORIZON (1300..1700)!
+    float m3_throttle_slew_us_per_s = 1200.0f; // Manual M3 throttle slew limit (0.83 s full scale)
 
     // VL53L0X (I2C0)
     int l0x_sda_pin = 9;
@@ -78,6 +95,13 @@ struct FlightHardwareConfig {
 };
 
 constexpr FlightHardwareConfig kDefaultFlightConfig{};
+
+static_assert(kDefaultFlightConfig.wifi_tx_power_qdbm >= 8 && kDefaultFlightConfig.wifi_tx_power_qdbm <= 84,
+              "esp_wifi_set_max_tx_power(): 0.25 dBm units, valid range [8, 84]");
+
+static_assert(kDefaultFlightConfig.rc_hold_gap_ms > 0 &&
+                  kDefaultFlightConfig.rc_hold_gap_ms < kDefaultFlightConfig.rc_disarm_gap_ms,
+              "RC failsafe: STAGE1 (hold) threshold must be positive and below the STAGE2 (disarm) threshold");
 
 } // namespace config
 } // namespace chong_fly
