@@ -42,6 +42,9 @@ def _telemetry_typical():
              dshot_err_x100=(0, 5, 10, 150), vbat_cv=1205, amps_ca=-310, mah=412,
              alt_slant_mm=982, alt_height_mm=1000, alt_vz_mms=-14, alt_sample_id=65534,
              flow_dx=-3, flow_dy=7, flow_vx_mms=-21, flow_vy_mms=44, flow_squal=117,
+             uptime_ms=123_456_789, boot_count=7, reset_reason=1, wifi_rssi_dbm=-52,
+             link_loss_total=3, link_loss_while_armed=1, rc_gap_ms=21, max_rc_gap_1s_ms=47,
+             max_rc_gap_ms=192, 
              tof_sample_id=65535, tof_dist_mm=tuple(60+53*i for i in range(64)))
     return v
 
@@ -56,6 +59,9 @@ def _telemetry_extreme():
              rpm=(2**32-1,)*4, dshot_err_x100=(65535,)*4, vbat_cv=65535, amps_ca=-32768, mah=65535,
              alt_slant_mm=65535, alt_height_mm=-32768, alt_vz_mms=32767, alt_sample_id=65535,
              flow_dx=-32768, flow_dy=32767, flow_vx_mms=-32768, flow_vy_mms=32767, flow_squal=255,
+             uptime_ms=2**32-1, boot_count=65535, reset_reason=255, wifi_rssi_dbm=-128,
+             link_loss_total=65535, link_loss_while_armed=65535, rc_gap_ms=65535,
+             max_rc_gap_1s_ms=65535, max_rc_gap_ms=65535, 
              tof_sample_id=0, tof_dist_mm=tuple(65535 if i % 2 else 0 for i in range(64)))
     return v
 

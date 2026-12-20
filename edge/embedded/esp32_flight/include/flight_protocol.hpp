@@ -38,6 +38,23 @@ enum class ModeReason : uint8_t {
     LINK_LOSS_DISARM        = 10,
     KILL_SWITCH             = 11,
     AUTO_LEASE_EXPIRED      = 12,
+    // TAKEOFF (auto take-off, see flight_modes.hpp). Values only ever appended: the sender / flight_logger tables and
+    // edge/flight_link decode mode_reason as a plain number.
+    TAKEOFF_START           = 13,  // ramp started (armed M3 on the ground)
+    TAKEOFF_COMPLETE        = 14,  // altimeter >= handoff height: AltitudeHold took over in M1 (hover seeded from the ramp)
+    TAKEOFF_TIMEOUT         = 15,  // no valid height >= handoff after takeoff_cap_dwell_s at the throttle ceiling -> M3, slide down
+    TAKEOFF_ABORT_STICKS    = 16,  // roll / pitch / yaw stick moved -> M3
+    TAKEOFF_ABORT_TILT      = 17,  // tilt > takeoff_abort_tilt_deg -> M3
+    TAKEOFF_ABORT_ALT_LOST  = 18,  // altimeter invalid for > takeoff_alt_lost_s -> M3
+    DENY_TAKEOFF            = 19,  // takeoff / M1 / M2 / M5 / arm-in-M1/M2 refused: not on the ground, sticks, tilt, ...
+    TAKEOFF_ABORT_USER      = 20,  // the pilot requested M3 during the takeoff
+    TAKEOFF_ABORT_RC_HOLD   = 21,  // STAGE1 RC HOLD during the takeoff (STAGE1 slides the throttle down itself)
+    // AUTOCAL (automatic hover calibration at cal_target_m, see flight_modes.hpp). Appended after TAKEOFF_*: same plain-number decoding.
+    CAL_START               = 22,  // calibration started (armed M3 on the ground): take-off ramp, then the closed-loop climb
+    CAL_COMPLETE            = 23,  // hover throttle measured and applied (RAM now, NVS at disarm); M1 holds cal_target_m
+    CAL_TIMEOUT             = 24,  // no steady window within cal_timeout_s of the hand-off -> M3, slide down
+    CAL_ABORT_HIGH          = 25,  // height > cal_abort_high_m (the tether is 0.7 m) -> M3, slide down
+    CAL_RESULT_BAD          = 26,  // the measured hover throttle is outside the sane range / at the ceiling -> M3, slide down, NVS untouched
 };
 
 // Control packet flags (`FlightRcUdpPacket::flags`)
@@ -47,6 +64,8 @@ static constexpr uint8_t kRcFlagSetHoverPwm   = 0x04;
 static constexpr uint8_t kRcFlagAltGain1x     = 0x08;  // 0 = safe 0.5x kp/kd/ki; 1 = full 1.0x
 static constexpr uint8_t kRcFlagEnableAuto    = 0x10;  // Explicit opt-in for M5 AUTO stub
 static constexpr uint8_t kRcFlagClearHoverPwm = 0x20;  // Clear hover_pwm calibration (RAM + NVS)
+static constexpr uint8_t kRcFlagTakeoff       = 0x40;  // Auto take-off request: acts on the RISING edge only (armed M3, on the ground)
+static constexpr uint8_t kRcFlagAutoCal       = 0x80;  // Automatic hover calibration request (like kRcFlagTakeoff: rising edge + M1 request); the LAST free flag bit
 
 // Telemetry status flags (`FlightTelemUdpPacket::status_flags`)
 static constexpr uint16_t kStatusArmed              = (1u << 0);
@@ -63,6 +82,8 @@ static constexpr uint16_t kStatusTofI2c400kFallback = (1u << 10);
 static constexpr uint16_t kStatusAltGain1x          = (1u << 11);
 static constexpr uint16_t kStatusHoverFromNvs       = (1u << 12); // 1 = loaded from NVS, 0 = set by sender
 static constexpr uint16_t kStatusRcHold             = (1u << 13); // 1 = ARMED and in STAGE1 RC HOLD (RC silent > rc_hold_gap_ms)
+static constexpr uint16_t kStatusTakeoff            = (1u << 14); // 1 = auto take-off ramp in progress (armed, active mode M3)
+static constexpr uint16_t kStatusAutoCal            = (1u << 15); // 1 = the running take-off is a hover calibration (bit 14 is set too); the LAST status bit
 
 #pragma pack(push, 1)
 
